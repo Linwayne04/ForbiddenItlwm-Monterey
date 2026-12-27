@@ -2,6 +2,7 @@
 #include "MontereyTxBudget.hpp"
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
 
 int main()
 {
@@ -21,12 +22,31 @@ int main()
     burst.reset();
     assert(!burst.note(0, 87463));
     assert(!burst.note(10000, 611915));
-    assert(burst.note(15000, 100000));
+    assert(!burst.note(15000, 100000));
+    assert(!burst.note(15000, 540000));
+    assert(burst.note(15000, 240000));
     assert(burst.ready(20000));
     assert(!burst.ready(15000 + TxBulkBurst::kGapUS));
     assert(!burst.note(15000 + TxBulkBurst::kGapUS, 1500));
     assert(!burst.note(0, 1500)); // decreasing clock time cannot revive a burst
     assert(burst.note(1, ~0U) && burst.bytes == TxBulkBurst::kBytes);
     assert(!burst.ready(0));
+    // Approximate the measured half-duty channel: short runs of ~1300
+    // byte frames with repeated gaps over the old 250 ms reset threshold.
+    for (unsigned frames : {240U, 550U}) {
+        burst.reset();
+        unsigned ordinary = 0, aggregated = 0;
+        for (unsigned cycle = 0; cycle < 32; ++cycle) {
+            for (unsigned n = 0; n < frames; ++n) {
+                const uint64_t now = 512000ULL * cycle + (240000ULL * n) / frames;
+                if (burst.note(now, 1302))
+                    ++aggregated;
+                else
+                    ++ordinary;
+            }
+        }
+        assert(ordinary == (TxBulkBurst::kBytes - 1) / 1302);
+        assert(aggregated + ordinary == 32 * frames);
+    }
     puts("Monterey TX budget and bounded per-peer burst tests passed");
 }

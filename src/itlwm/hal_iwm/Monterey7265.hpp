@@ -2,7 +2,7 @@
 #pragma once
 #include "AWDLFrameParser.hpp"
 #include "AWDLDataFrame.hpp"
-#include "AWDLBlockAck.hpp"
+#include "MontereyBaPeers.hpp"
 #include "MontereyLinkStats.hpp"
 #include "MontereyTxBudget.hpp"
 #include "MontereyTxAmsdu.hpp"
@@ -63,14 +63,11 @@ struct Observer {
     uint16_t edcaTxopUS = 3008; // 3 ms EDCA BE TXOP burst (ctl=103 on, ctl=104 off)
     bool rxBaEnabled = true;    // RX Block Ack (A-MPDU receive) enabled (ctl=105 on, ctl=106 off)
     bool rxBaFaulted = false;
-    bool rxBaPeerStaAdded = false;
-    int rxBaPeerGen = -1;
-    uint8_t rxBaPeerAddr[6] = {};
-    uint8_t rxBaActiveTids = 0;
-    uint8_t rxBaPendingDelTids = 0;
+    BaPeers peers{};
+    BaPending rxBaPending{};
     uint16_t rxBaSeq = 1;
-    ItlAWDL::PendingAddbaRequests rxBaPending{};
-    ItlAWDL::RxSequenceTracker rxSeqTracker{};
+    bool baQuarantined = false;
+    int baCommandFailedGen = -1;
     unsigned rxAddbaReq = 0;
     unsigned lastPublishedRxAddbaReq = 0;
     unsigned rxBaSessions = 0;
@@ -83,7 +80,7 @@ struct Observer {
     unsigned lastPublishedRxAmpduFrames = 0;
     unsigned rxDupDropped = 0;
     unsigned lastPublishedRxDupDropped = 0;
-    static constexpr uint8_t kPeerStaId = 3;
+    uint8_t txBaStaId = BaPeer::kInvalid;
     static constexpr int kTxAggQid = 10; // IWM_FIRST_AGG_TX_QUEUE + 0 (TID 0)
     static constexpr uint8_t kTxAggTid = 0;
     static constexpr int kTxAggWindow = 62; // strictly < 64 BA window
@@ -93,7 +90,7 @@ struct Observer {
     bool txBaEnabled = true;        // TX Block Ack (A-MPDU upload) enabled (ctl=107 on, ctl=108 off)
     bool txBaUseLqTable = true;     // Use IWM_LQ_CMD + IWM_TX_CMD_FLG_STA_RATE on agg queue (ctl=109 on, ctl=110 off)
     bool txBaFaulted = false;
-    bool txBaActive = false;        // Bulk unicast data (>400B) routes to qid=10, sta_id=3, QoS TID 0
+    bool txBaActive = false;        // Bulk unicast data (>400B) routes to qid=10, txBaStaId, QoS TID 0
     bool txBaQueueEnabled = false;  // SCD qid=10 enabled in firmware
     bool txBaWantRequest = false;   // Set by TX path to ask txBaTask7265 to send ADDBA Request
     bool txBaAnswerReady = false;   // Set by rx.cpp when ADDBA Response arrives
@@ -150,8 +147,6 @@ struct Observer {
     unsigned txAggStalls = 0;
     unsigned lastPublishedTxAggStalls = 0;
     unsigned lastPublishedTxAggRingQueued = 0xffffffffU;
-    uint16_t rxLastSeq[8] = {};
-    uint8_t rxLastSeqValid = 0;
     uint32_t txBaLastDelbaReason = 0;
     uint32_t lastPublishedTxBaLastDelbaReason = 0xffffffffU;
     uint32_t txBaQueueErr = 0;

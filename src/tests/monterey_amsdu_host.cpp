@@ -136,7 +136,8 @@ struct ItlIwm {
                int sta = 0, bool = false) {
         assert(gated);
         if (agg) {
-            assert(qid == 10 && sta == 3 && m->bytes[0] == 0x88);
+            assert(qid == 10 && sta == observer7265.txBaStaId && m->bytes[0] == 0x88);
+            assert(observer7265.peers.owns(sta, com.sc_generation, m->bytes.data() + 4));
             assert((ItlAWDL::read16(m->bytes.data() + 22) >> 4) % 256 == com.txq[qid].cur);
         } else {
             assert(m->bytes[0] == 0x08);
@@ -232,11 +233,16 @@ int main() {
     AirportItlwm airport{&driver};
     auto &obs = driver.observer7265;
     obs.txReady = obs.standaloneActive = obs.standaloneStaOk = true;
-    obs.txGen = obs.rxBaPeerGen = driver.com.sc_generation;
+    obs.txGen = driver.com.sc_generation;
+    auto *first = obs.peers.reserve(obs.txGen, other);
+    first->publish();
+    auto *active = obs.peers.reserve(obs.txGen, peer);
+    active->publish();
+    obs.txBaStaId = active->staId;
+    assert(obs.txBaStaId == 4);
     memcpy(obs.txBaPeerAddr, peer, 6);
-    memcpy(obs.rxBaPeerAddr, peer, 6);
     memcpy(obs.awdlAddr, local, 6);
-    obs.rxBaPeerStaAdded = obs.txBaActive = obs.txBaQueueEnabled = true;
+    obs.txBaActive = obs.txBaQueueEnabled = true;
     auto &session = obs.txAmsdu;
     assert(!session.isEnabled());
     session.setEnabled(true); // old control 111 must not bypass the 7265D restriction
@@ -289,24 +295,26 @@ int main() {
     // A stale active agreement must not turn the next invitation into
     // A-MPDU traffic. Use the same packet sizes as the real radio.
     session.setEnabled(false);
-    for (unsigned n = 0; n < 220; ++n) {
+    const unsigned previewPairs = 440; // 1.34 MB before retries
+    const unsigned bulkPairs = ItlMonterey::TxBulkBurst::kBytes / (2 * 1484) + 2;
+    for (unsigned n = 0; n < previewPairs; ++n) {
         run(source(peer, 1484, 1), source(peer, 1484, 2));
         assert(sent.size() == 2 && sent.front()[0] == 0x08 && sent.back()[0] == 0x08);
         nowUS += 250;
     }
-    assert(pairCalls == 0 && obs.txBaWarmupFrames == 440 && !obs.txBaWantRequest);
-    for (unsigned n = 0; n < 60; ++n)
+    assert(pairCalls == 0 && obs.txBaWarmupFrames == 2 * previewPairs && !obs.txBaWantRequest);
+    for (unsigned n = previewPairs; n < bulkPairs; ++n)
         run(source(peer, 1484, 1), source(peer, 1484, 2));
     assert(sent.size() == 2 && sent.front()[0] == 0x88 && sent.front()[24] == 0 && pairCalls == 0);
     nowUS += ItlMonterey::TxBulkBurst::kGapUS;
     run(source(peer, 1484, 1), source(peer, 1484, 2));
     assert(sent.front()[0] == 0x08 && !obs.txBurst.ready(nowUS));
-    obs.txBaActive = false;
+    obs.txBaActive = obs.txBaQueueEnabled = false;
     obs.watchdogTicks = 42;
-    for (unsigned n = 0; n < 260; ++n)
+    for (unsigned n = 0; n < bulkPairs; ++n)
         run(source(peer, 1484, 1), source(peer, 1484, 2));
     assert(obs.txBaWantRequest && !memcmp(obs.txBaRequestPeer, peer, 6));
-    obs.txBaActive = true;
+    obs.txBaActive = obs.txBaQueueEnabled = true;
     obs.txBaWantRequest = false;
     session.enabled = true;
     driver.com.txq[10].cur = 255;
@@ -340,7 +348,7 @@ int main() {
     }
     assert(obs.txAmsduFallback == 2);
     for (auto *flag :
-         {&session.enabled, &session.agreed, &obs.txBaActive, &obs.txBaQueueEnabled, &obs.rxBaPeerStaAdded}) {
+         {&session.enabled, &session.agreed, &obs.txBaActive, &obs.txBaQueueEnabled, &active->online}) {
         *flag = false;
         run(source(peer, 1484, 1), source(peer, 1484, 2));
         assert(sent.size() == 2);
@@ -348,7 +356,24 @@ int main() {
     }
     run(source(peer, 1484, 1), source(other, 1484, 2));
     assert(sent.size() == 2 && !memcmp(sent[1].data() + 4, other, 6));
-    assert(!obs.txBurst.ready(nowUS));
+    assert(sent[0][0] == 0x88 && sent[1][0] == 0x08);
+    assert(obs.txBurst.ready(nowUS));
+    // A different receiver cannot steal q10 even with an empty ring.
+    obs.watchdogTicks += 5;
+    for (unsigned i = 0; i < bulkPairs; ++i) {
+        run(source(other, 1484, 1), source(other, 1484, 2));
+        assert(sent.size() == 2 && sent[0][0] == 0x08 && sent[1][0] == 0x08);
+    }
+    assert(!obs.txBaWantRequest && !memcmp(obs.txBulkPeerAddr, peer, 6));
+    assert(obs.txBurst.ready(nowUS));
+    // The same queue is eligible again after a short AWDL absence.
+    nowUS += 350000;
+    run(source(peer, 1484, 1), source(group, 1484, 2));
+    assert(sent[0][0] == 0x88);
+    obs.txBaStaId = first->staId;
+    run(source(peer, 1484, 1), source(peer, 1484, 2));
+    assert(sent.size() == 2 && sent[0][0] == 0x08 && sent[1][0] == 0x08);
+    obs.txBaStaId = active->staId;
     run(source(peer, 1484, 1), source(group, 1484, 2));
     obs.txBurst.note(nowUS, ItlMonterey::TxBulkBurst::kBytes);
     assert(sent.size() == 2 && sent[1][0] == 0x08);

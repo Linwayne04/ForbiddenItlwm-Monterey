@@ -42,7 +42,7 @@ def main():
     if a.target=='monterey':
         NAME='Monterey7265Probe'
         ID='local.itlwm.Monterey7265Probe'
-        VER='0.9.27'
+        VER='0.9.28'
     out=a.out;obj=out/'obj';obj.mkdir(parents=True,exist_ok=True)
     fw=R/'include/FwBinary.cpp'
     fw_dir=R/'itlwm/firmware'

@@ -6,9 +6,12 @@ namespace ItlMonterey {
 // An AirDrop invitation can include a large preview. Do not negotiate
 // Block Ack on a lifetime packet count, or hold packets to test the rate.
 struct TxBulkBurst {
-    static constexpr unsigned kBytes = 768U * 1024U;
-    static constexpr uint64_t kWindowUS = 750000;
-    static constexpr uint64_t kGapUS = 250000;
+    // A measured invitation was 1.14 MB before Wi-Fi encapsulation.
+    // A half-duty AWDL peer can leave the channel for over 250 ms on
+    // each cycle. Count multiple cycles before deciding a flow is slow.
+    static constexpr unsigned kBytes = 1536U * 1024U;
+    static constexpr uint64_t kWindowUS = 4000000;
+    static constexpr uint64_t kGapUS = 1000000;
     uint64_t startUS = 0;
     uint64_t lastUS = 0;
     unsigned bytes = 0;

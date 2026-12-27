@@ -24,6 +24,9 @@ print("Loaded", match.strip() if match else "absent")
 print("AWDL", next((line for line in run("ifconfig").splitlines() if line.startswith("awdl0:")), "absent"))
 keys = ("ProbeVersion", "StandaloneState", "ActualPhyChan", "ActualPhyBw",
         "TxState", "TxBaState", "TxBaEnabled", "TxBaReqsSent", "TxBaAnswersRx",
+        "BaPeerCount", "TxBaStaId", "BaQuarantined", "BaCmdBlocked", "TxBaStaStatus",
+        "RxBaState", "RxBaEnabled", "RxBaActiveTids", "RxBaAddPeerStatus", "RxBaStatus",
+        "RxBaTidsSta3", "RxBaTidsSta4", "RxBaSessions", "RxAmpduFrames", "FwErrId", "FwErrData1", "FwErrHcmd",
         "TxBaWarmupFrames", "TxBaIdleCloses", "RxDelba", "TxBaLastDelbaReason",
         "TxAggRingQueued", "TxRingQueued", "TxAggSingleFail", "TxAggBarsSent",
         "TxAmsduSupported", "TxAmsduEnabled", "TxAmsduAgreed", "TxAmsduPairs", "TxAmsduFallback",

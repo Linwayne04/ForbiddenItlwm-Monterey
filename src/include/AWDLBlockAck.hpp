@@ -17,7 +17,7 @@ struct AddbaRequest {
     uint16_t window, ssn;
 };
 
-// The listener has one peer station. Coalesce repeats per TID while retaining
+// Each list has one peer station. Coalesce repeats per TID while retaining
 // requests for other TIDs, including those waiting for a DELBA to finish.
 struct PendingAddbaRequests {
     bool empty() const { return !pending; }

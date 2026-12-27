@@ -157,7 +157,7 @@ attach(IOPCIDevice *device)
 #endif
 #ifdef ITL_MONTEREY_PASSIVE
     if (auto *ctl = getController()) {
-        ctl->setProperty("ITL7265ProbeVersion", (uint32_t)37, 32);
+        ctl->setProperty("ITL7265ProbeVersion", (uint32_t)38, 32);
         ctl->setProperty("ITL7265ListenMode", (uint32_t)0, 32);
         ctl->setProperty("ITL7265DualMacFailed", (uint32_t)0, 32);
         ctl->setProperty("ITL7265SingleMacErr", (uint32_t)0, 32);
@@ -2264,13 +2264,86 @@ uint8_t ItlIwm::montereyAwdlChannel()
     return 0;
 }
 
+static_assert(ItlMonterey::BaPeers::kFirst > IWM_MONITOR_STA_ID &&
+              ItlMonterey::BaPeers::kFirst > IWM_STATION_ID &&
+              ItlMonterey::BaPeers::kFirst > IWM_AUX_STA_ID &&
+              ItlMonterey::BaPeers::kFirst + ItlMonterey::BaPeers::kSlots <= IWM_STATION_COUNT,
+              "AWDL peer station range overlaps reserved firmware IDs");
+
+void ItlIwm::iwm_monterey_publish_ba(struct iwm_softc *sc)
+{
+    auto &obs = observer7265;
+    const int gen = sc->sc_generation;
+    if (auto *ctl = getController()) {
+        ctl->setProperty("ITL7265BaPeerCount", obs.peers.count(gen), 32);
+        ctl->setProperty("ITL7265RxBaActiveTids", (uint32_t)obs.peers.tids(gen), 32);
+        const auto &a = obs.peers.slots[0];
+        const auto &b = obs.peers.slots[1];
+        ctl->setProperty("ITL7265RxBaTidsSta3", (uint32_t)(a.live(gen) ? a.tids() : 0), 32);
+        ctl->setProperty("ITL7265RxBaTidsSta4", (uint32_t)(b.live(gen) ? b.tids() : 0), 32);
+        ctl->setProperty("ITL7265TxBaStaId", (uint32_t)obs.txBaStaId, 32);
+        ctl->setProperty("ITL7265BaQuarantined", (uint32_t)obs.baQuarantined, 32);
+        ctl->setProperty("ITL7265BaCmdBlocked", (uint32_t)(obs.baCommandFailedGen == gen), 32);
+        ctl->setProperty("ITL7265RxBaEnabled", (uint32_t)obs.rxBaEnabled, 32);
+        ctl->setProperty("ITL7265TxBaEnabled", (uint32_t)obs.txBaEnabled, 32);
+    }
+}
+
+// Return a transport failure separately from a firmware rejection. After
+// a timeout neither RX nor TX can assume that the station command failed.
+int ItlIwm::iwm_monterey_ba_sta_cmd(struct iwm_softc *sc, struct iwm_add_sta_cmd &cmd,
+                                    int gen, uint32_t &status)
+{
+    auto &obs = observer7265;
+    if (sc->sc_generation != gen || obs.standaloneGen != gen || obs.baQuarantined ||
+        obs.baCommandFailedGen == gen || (sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
+        status = 0x80000000U | ENXIO;
+        return ENXIO;
+    }
+    const bool haveStaType = isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE);
+    const size_t len = haveStaType ? sizeof(cmd) : sizeof(struct iwm_add_sta_cmd_v7);
+    status = IWM_ADD_STA_SUCCESS;
+    int err = iwm_send_cmd_pdu_status(sc, IWM_ADD_STA, len, &cmd, &status);
+    if (sc->sc_generation != gen || (sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
+        err = ENXIO;
+    } else if (err) {
+        obs.baCommandFailedGen = gen;
+        iwm_monterey_publish_ba(sc);
+    }
+    if (err)
+        status = 0x80000000U | (uint32_t)err;
+    return err ? err : ((status & IWM_ADD_STA_STATUS_MASK) == IWM_ADD_STA_SUCCESS ? 0 : EIO);
+}
+
+int ItlIwm::iwm_monterey_remove_rx_tid(struct iwm_softc *sc, ItlMonterey::BaPeer &entry,
+                                       uint8_t tid, int gen)
+{
+    if (!entry.live(gen) || !entry.active(tid))
+        return 0;
+    struct iwm_add_sta_cmd cmd = {};
+    cmd.sta_id = entry.staId;
+    cmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(0, 0));
+    cmd.add_modify = IWM_STA_MODE_MODIFY;
+    cmd.remove_immediate_ba_tid = tid;
+    cmd.modify_mask = IWM_STA_MODIFY_REMOVE_BA_TID;
+    uint32_t status = 0;
+    const int err = iwm_monterey_ba_sta_cmd(sc, cmd, gen, status);
+    if (!err)
+        entry.stop(tid);
+    else if (auto *ctl = getController()) {
+        ctl->setProperty("ITL7265RxBaStatus", status, 32);
+        ctl->setProperty("ITL7265RxBaState", "remove-ba-failed");
+    }
+    return err;
+}
+
 void ItlIwm::iwm_monterey_standalone_leave(struct iwm_softc *sc)
 {
     if (!observer7265.standaloneActive && !observer7265.standaloneStaOk)
         return;
     const int genBefore = sc->sc_generation;
     constexpr uint32_t listenMac = IWM_FW_CMD_ID_AND_COLOR(0, 0);
-    // CRITICAL: disable TX aggregation queue 10 BEFORE removing peer STA 3 (prevents FW assert 0x219F/0x21A0).
+    // Stop q10 before removing its owner (firmware 0x219F/0x21A0).
     iwm_monterey_tx_ba_teardown(sc, false, true);
     observer7265.txBaWantRequest = false;
     observer7265.txBaAnswerReady = false;
@@ -2284,18 +2357,35 @@ void ItlIwm::iwm_monterey_standalone_leave(struct iwm_softc *sc)
     observer7265.standaloneActive = false;
     observer7265.standaloneStaOk = false;
     observer7265.standaloneBoundChan = 0;
-    const bool hadRxBaPeer = observer7265.rxBaPeerStaAdded && observer7265.rxBaPeerGen == genBefore;
-    observer7265.rxBaPeerStaAdded = false;
-    observer7265.rxBaPeerGen = -1;
-    observer7265.rxBaActiveTids = 0;
-    observer7265.rxBaPendingDelTids = 0;
-    observer7265.rxBaPending.clear();
+    auto clearPending = [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+        static_cast<ItlIwm *>(arg0)->observer7265.rxBaPending.clear();
+        return kIOReturnSuccess;
+    };
+    if (getMainWorkLoop()->inGate())
+        clearPending(nullptr, this, nullptr, nullptr, nullptr);
+    else
+        getMainCommandGate()->runAction(clearPending, this);
     if (observer7265.standaloneGen == genBefore && !(sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
-        if (hadRxBaPeer && sc->sc_generation == genBefore) {
-            struct iwm_rm_sta_cmd rmPeer = {};
-            rmPeer.sta_id = 3;
-            iwm_send_cmd_pdu(sc, IWM_REMOVE_STA, 0, sizeof(rmPeer), &rmPeer);
+        for (auto &entry : observer7265.peers.slots) {
+            if (!entry.live(genBefore))
+                continue;
+            bool clean = !observer7265.txBaQueueEnabled;
+            for (uint8_t tid = 0; clean && tid < 8; ++tid)
+                clean = !iwm_monterey_remove_rx_tid(sc, entry, tid, genBefore);
+            bool removed = false;
+            if (clean && sc->sc_generation == genBefore &&
+                observer7265.baCommandFailedGen != genBefore && !observer7265.baQuarantined &&
+                !(sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
+                struct iwm_rm_sta_cmd rmPeer = {};
+                rmPeer.sta_id = entry.staId;
+                const int err = iwm_send_cmd_pdu(sc, IWM_REMOVE_STA, 0, sizeof(rmPeer), &rmPeer);
+                removed = !err && sc->sc_generation == genBefore;
+                if (err && sc->sc_generation == genBefore)
+                    observer7265.baCommandFailedGen = genBefore;
+            }
+            entry.retire(removed);
         }
+        iwm_monterey_publish_ba(sc);
         const uint8_t staId = observer7265.standaloneStaId;
         const bool wasBssSta = (staId == IWM_STATION_ID);
         if (wasActive && sc->sc_generation == genBefore) {
@@ -2723,6 +2813,7 @@ void ItlIwm::iwm_monterey_standalone_task(void *arg)
         ctl->setProperty("ITL7265PhyBw", __atomic_load_n(&that->observer7265.actualPhyBw, __ATOMIC_RELAXED), 32);
         ctl->setProperty("ITL7265SfErr", (uint32_t)sfErr, 32);
         ctl->setProperty("ITL7265PwrErr", (uint32_t)pwrErr, 32);
+        that->iwm_monterey_publish_ba(sc);
         ctl->setProperty("ITL7265StandalonePhyErr", (uint32_t)phyErr, 32);
         ctl->setProperty("ITL7265StandaloneMacErr", (uint32_t)macErr, 32);
         ctl->setProperty("ITL7265StandaloneBindErr", (uint32_t)bindErr, 32);
@@ -2762,12 +2853,9 @@ void ItlIwm::iwm_monterey_tx_ba_teardown(struct iwm_softc *sc, bool sendDelba, b
     auto &obs = observer7265;
     const int genBefore = sc->sc_generation;
     constexpr uint32_t listenMac = IWM_FW_CMD_ID_AND_COLOR(0, 0);
-    constexpr uint8_t kPeerStaId = ItlMonterey::Observer::kPeerStaId;
+    const uint8_t peerStaId = obs.txBaStaId;
     constexpr int kAggQid = ItlMonterey::Observer::kTxAggQid;
     constexpr uint8_t kAggTid = ItlMonterey::Observer::kTxAggTid;
-    const bool haveStaType = isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE);
-    const size_t staCmdSize = haveStaType ? sizeof(struct iwm_add_sta_cmd) : sizeof(struct iwm_add_sta_cmd_v7);
-
     // 1) Stop admitting new frames into qid=10 under the main workloop gate.
     auto stopActive = [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
         auto *self = static_cast<ItlIwm *>(arg0);
@@ -2782,46 +2870,57 @@ void ItlIwm::iwm_monterey_tx_ba_teardown(struct iwm_softc *sc, bool sendDelba, b
         getMainCommandGate()->runAction(stopActive, this);
 
     const bool wasQueueEnabled = obs.txBaQueueEnabled;
-    if (wasQueueEnabled && obs.standaloneGen == genBefore && !(sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
-        // 2) Disable TID 0 TX ONLY (do NOT clear tfd_queue_msk while SCD q10 is still enabled,
-        //    otherwise iwm-7265D-29 asserts SW_ERR 0x21A0!).
-        if (obs.rxBaPeerStaAdded && obs.rxBaPeerGen == genBefore && sc->sc_generation == genBefore) {
-            struct iwm_add_sta_cmd dcmd = {};
-            dcmd.sta_id = kPeerStaId;
-            dcmd.mac_id_n_color = htole32(listenMac);
-            dcmd.add_modify = IWM_STA_MODE_MODIFY;
-            dcmd.modify_mask = IWM_STA_MODIFY_TID_DISABLE_TX;
-            dcmd.tid_disable_tx = htole16(0xffff);
-            uint32_t status = IWM_ADD_STA_SUCCESS;
-            iwm_send_cmd_pdu_status(sc, IWM_ADD_STA, staCmdSize, &dcmd, &status);
-        }
-        // 3) Flush queue 10 and disable it in SCD while sta_id=3 still owns it.
-        if (sc->sc_generation == genBefore)
-            iwm_flush_tx_path(sc, 1U << kAggQid);
-        if (sc->sc_generation == genBefore) {
+    if (wasQueueEnabled) {
+        if (obs.standaloneGen != genBefore || (sc->sc_flags & IWM_FLAG_SHUTDOWN) ||
+            !obs.peers.owns(peerStaId, genBefore, obs.txBaPeerAddr))
+            return;
+        // Disable TID first. Clearing the queue mask before SCD disables
+        // q10 triggers 0x21A0. Never recycle the ring on an uncertain stop.
+        struct iwm_add_sta_cmd dcmd = {};
+        dcmd.sta_id = peerStaId;
+        dcmd.mac_id_n_color = htole32(listenMac);
+        dcmd.add_modify = IWM_STA_MODE_MODIFY;
+        dcmd.modify_mask = IWM_STA_MODIFY_TID_DISABLE_TX;
+        dcmd.tid_disable_tx = htole16(0xffff);
+        uint32_t status = 0;
+        int err = iwm_monterey_ba_sta_cmd(sc, dcmd, genBefore, status);
+        if (!err && sc->sc_generation == genBefore)
+            err = iwm_flush_tx_path(sc, 1U << kAggQid);
+        if (!err && sc->sc_generation == genBefore && !(sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
             struct iwm_scd_txq_cfg_cmd qcmd = {};
             qcmd.scd_queue = kAggQid;
             qcmd.enable = IWM_SCD_CFG_DISABLE_QUEUE;
-            qcmd.sta_id = kPeerStaId;
+            qcmd.sta_id = peerStaId;
             qcmd.tid = kAggTid;
-            iwm_send_cmd_pdu(sc, IWM_SCD_QUEUE_CFG, 0, sizeof(qcmd), &qcmd);
+            err = iwm_send_cmd_pdu(sc, IWM_SCD_QUEUE_CFG, 0, sizeof(qcmd), &qcmd);
         }
-        // 4) ONLY AFTER SCD_QUEUE_CFG(DISABLE), clear tfd_queue_msk if keeping sta_id=3 alive.
-        if (!willRemoveSta && obs.rxBaPeerStaAdded && obs.rxBaPeerGen == genBefore && sc->sc_generation == genBefore) {
+        if (sc->sc_generation != genBefore || (sc->sc_flags & IWM_FLAG_SHUTDOWN))
+            return;
+        if (err) {
+            obs.baCommandFailedGen = genBefore;
+            obs.txBaFaulted = true;
+            iwm_monterey_publish_ba(sc);
+            if (auto *ctl = getController())
+                ctl->setProperty("ITL7265TxBaState", "stop-failed");
+            return;
+        }
+        if (!willRemoveSta) {
             struct iwm_add_sta_cmd qclear = {};
-            qclear.sta_id = kPeerStaId;
+            qclear.sta_id = peerStaId;
             qclear.mac_id_n_color = htole32(listenMac);
             qclear.add_modify = IWM_STA_MODE_MODIFY;
             qclear.modify_mask = IWM_STA_MODIFY_QUEUES;
             qclear.tfd_queue_msk = 0;
-            uint32_t status = IWM_ADD_STA_SUCCESS;
-            iwm_send_cmd_pdu_status(sc, IWM_ADD_STA, staCmdSize, &qclear, &status);
+            if (iwm_monterey_ba_sta_cmd(sc, qclear, genBefore, status))
+                obs.baCommandFailedGen = genBefore;
         }
     }
+    if (sc->sc_generation != genBefore)
+        return;
     obs.txBaQueueEnabled = false;
     obs.txAggStallSinceTick = 0;
 
-    // 4) Reclaim any queued mbufs and reset ring 10 cleanly under the main workloop gate.
+    // Reclaim queued mbufs only after SCD has released q10.
     auto drainAggRing = [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
         auto *self = static_cast<ItlIwm *>(arg0);
         auto &ring = self->com.txq[ItlMonterey::Observer::kTxAggQid];
@@ -2847,6 +2946,8 @@ void ItlIwm::iwm_monterey_tx_ba_teardown(struct iwm_softc *sc, bool sendDelba, b
     else
         getMainCommandGate()->runAction(drainAggRing, this);
 
+    obs.txBaStaId = ItlMonterey::BaPeer::kInvalid;
+    iwm_monterey_publish_ba(sc);
     if (sendDelba && wasQueueEnabled && obs.txReady && sc->sc_generation == genBefore &&
         !(sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
         static constexpr uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
@@ -2871,37 +2972,25 @@ int ItlIwm::iwm_monterey_ensure_peer_sta(struct iwm_softc *sc, const uint8_t pee
 {
     auto &obs = observer7265;
     constexpr uint32_t listenMac = IWM_FW_CMD_ID_AND_COLOR(0, 0);
-    constexpr uint8_t kPeerStaId = ItlMonterey::Observer::kPeerStaId;
     const bool haveStaType = isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE);
-    const size_t staCmdSize = haveStaType ? sizeof(struct iwm_add_sta_cmd) : sizeof(struct iwm_add_sta_cmd_v7);
-
-    if (obs.rxBaPeerStaAdded && obs.rxBaPeerGen == genBefore &&
-        memcmp(obs.rxBaPeerAddr, peer, 6) == 0) {
-        if (outStatus)
-            *outStatus = IWM_ADD_STA_SUCCESS;
+    if (sc->sc_generation != genBefore || obs.standaloneGen != genBefore ||
+        obs.baCommandFailedGen == genBefore || obs.baQuarantined ||
+        (sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
+        *outStatus = 0x80000000U | ENXIO;
+        return ENXIO;
+    }
+    if (obs.peers.find(genBefore, peer)) {
+        *outStatus = IWM_ADD_STA_SUCCESS;
         return 0;
     }
-
-    // If peer MAC changed since last session, tear down TX agg queue 10 BEFORE removing peer STA 3.
-    if (obs.rxBaPeerStaAdded && obs.rxBaPeerGen == genBefore) {
-        iwm_monterey_tx_ba_teardown(sc, false, true);
-        if (sc->sc_generation == genBefore) {
-            struct iwm_rm_sta_cmd rm = {};
-            rm.sta_id = kPeerStaId;
-            iwm_send_cmd_pdu(sc, IWM_REMOVE_STA, 0, sizeof(rm), &rm);
-        }
-        obs.rxBaPeerStaAdded = false;
-        obs.rxBaPeerGen = -1;
-        obs.rxBaActiveTids = 0;
-        __atomic_store_n(&obs.rxBaPendingDelTids, uint8_t(0), __ATOMIC_RELEASE);
-        memset(&obs.rxSeqTracker, 0, sizeof(obs.rxSeqTracker));
+    auto *entry = obs.peers.reserve(genBefore, peer);
+    if (!entry) {
+        *outStatus = 0x80000000U | ENOSPC;
+        return ENOSPC;
     }
 
-    if (sc->sc_generation != genBefore)
-        return ENXIO;
-
     struct iwm_add_sta_cmd pcmd = {};
-    pcmd.sta_id = kPeerStaId;
+    pcmd.sta_id = entry->staId;
     pcmd.mac_id_n_color = htole32(listenMac);
     IEEE80211_ADDR_COPY(pcmd.addr, peer);
     pcmd.tfd_queue_msk = 0;
@@ -2922,20 +3011,11 @@ int ItlIwm::iwm_monterey_ensure_peer_sta(struct iwm_softc *sc, const uint8_t pee
         IWM_STA_FLG_AGG_MPDU_DENS_MSK);
     if (haveStaType)
         pcmd.station_type = IWM_STA_LINK;
-    uint32_t status = IWM_ADD_STA_SUCCESS;
-    const int err = iwm_send_cmd_pdu_status(sc, IWM_ADD_STA, staCmdSize, &pcmd, &status);
-    if (outStatus)
-        *outStatus = err ? (0x80000000U | (uint32_t)err) : status;
-    if (sc->sc_generation != genBefore || err != 0 ||
-        (status & IWM_ADD_STA_STATUS_MASK) != IWM_ADD_STA_SUCCESS) {
-        return err ? err : EIO;
-    }
-    obs.rxBaPeerStaAdded = true;
-    obs.rxBaPeerGen = genBefore;
-    obs.rxBaActiveTids = 0;
-    obs.rxLastSeqValid = 0;
-    memcpy(obs.rxBaPeerAddr, peer, 6);
-    memset(&obs.rxSeqTracker, 0, sizeof(obs.rxSeqTracker));
+    const int err = iwm_monterey_ba_sta_cmd(sc, pcmd, genBefore, *outStatus);
+    if (err)
+        return err;
+    entry->publish();
+    iwm_monterey_publish_ba(sc);
     return 0;
 }
 
@@ -2951,7 +3031,7 @@ int ItlIwm::iwm_monterey_send_peer_lq(struct iwm_softc *sc)
         : __atomic_load_n(&obs.actualPhyBw, __ATOMIC_RELAXED);
 
     struct iwm_lq_cmd lq = {};
-    lq.sta_id = ItlMonterey::Observer::kPeerStaId;
+    lq.sta_id = obs.txBaStaId;
     lq.single_stream_ant_msk = singleAnt;
     lq.dual_stream_ant_msk = canMimo ? IWM_ANT_AB : singleAnt;
     lq.agg_time_limit = htole16(4000);
@@ -3051,7 +3131,7 @@ void ItlIwm::iwm_monterey_tx_ba_task(void *arg)
 
     const int genBefore = sc->sc_generation;
     constexpr uint32_t listenMac = IWM_FW_CMD_ID_AND_COLOR(0, 0);
-    constexpr uint8_t kPeerStaId = ItlMonterey::Observer::kPeerStaId;
+    const uint8_t peerStaId = obs.txBaStaId;
     constexpr int kAggQid = ItlMonterey::Observer::kTxAggQid;
     constexpr uint8_t kAggTid = ItlMonterey::Observer::kTxAggTid;
     static constexpr uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
@@ -3062,6 +3142,10 @@ void ItlIwm::iwm_monterey_tx_ba_task(void *arg)
     if (closing) {
         const bool idle = closing == ItlMonterey::Observer::kBaIdle;
         that->iwm_monterey_tx_ba_teardown(sc, idle);
+        if (obs.txBaQueueEnabled || sc->sc_generation != genBefore) {
+            splx(s);
+            return;
+        }
         obs.txBaAttempts = 0;
         if (idle)
             __atomic_fetch_add(&obs.txBaIdleCloses, 1U, __ATOMIC_RELAXED);
@@ -3083,55 +3167,63 @@ void ItlIwm::iwm_monterey_tx_ba_task(void *arg)
             if (ctl)
                 ctl->setProperty("ITL7265TxBaState", "peer-declined");
         } else {
-            uint32_t peerStaStatus = IWM_ADD_STA_SUCCESS;
-            const int peerErr = that->iwm_monterey_ensure_peer_sta(sc, obs.txBaPeerAddr, genBefore, &peerStaStatus);
-            if (peerErr != 0 || sc->sc_generation != genBefore) {
-                obs.txBaFaulted = true;
-                if (ctl) {
-                    ctl->setProperty("ITL7265TxBaStaStatus", peerStaStatus, 32);
-                    ctl->setProperty("ITL7265TxBaState", "peer-sta-failed");
-                }
+            auto currentBurst = [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                auto *self = static_cast<ItlIwm *>(arg0);
+                auto &state = self->observer7265;
+                return state.txReady && !state.txBaActive && !state.txBaQueueEnabled &&
+                    !state.txBaPendingDel && state.txAmsdu.generation == self->com.sc_generation &&
+                    state.baCommandFailedGen != self->com.sc_generation &&
+                    state.peers.owns(state.txBaStaId, self->com.sc_generation, state.txBaPeerAddr) &&
+                    montereyBurstReady(state, state.txBaPeerAddr) ? kIOReturnSuccess : kIOReturnNotReady;
+            };
+            if (that->getMainCommandGate()->runAction(currentBurst, that) != kIOReturnSuccess ||
+                sc->sc_generation != genBefore || (sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
+                if (ctl)
+                    ctl->setProperty("ITL7265TxBaState", "stale-owner");
             } else {
-                if (obs.txBaQueueEnabled)
-                    that->iwm_monterey_tx_ba_teardown(sc, false);
-
                 // Reset TX ring 10 cleanly so ring.cur == 0 matches ssn == 0 (avoids SCD hardware bug).
                 that->iwm_reset_tx_ring(sc, &sc->txq[kAggQid]);
                 int qErr = EIO;
                 if (that->iwm_nic_lock(sc)) {
-                    qErr = that->iwm_enable_txq(sc, kPeerStaId, kAggQid, IWM_TX_FIFO_BE, 0, kAggTid, 1);
+                    qErr = that->iwm_enable_txq(sc, peerStaId, kAggQid, IWM_TX_FIFO_BE, 0, kAggTid, 1);
                     that->iwm_nic_unlock(sc);
                 }
                 obs.txBaQueueErr = qErr ? (0x80000000U | (uint32_t)qErr) : 0U;
                 if (ctl)
                     ctl->setProperty("ITL7265TxBaQueueErr", obs.txBaQueueErr, 32);
 
-                if (qErr != 0 || sc->sc_generation != genBefore) {
-                    obs.txBaFaulted = true;
+                if (qErr != 0 || sc->sc_generation != genBefore || (sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
+                    if (sc->sc_generation == genBefore && !(sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
+                        obs.txBaFaulted = true;
+                        if (qErr == EWOULDBLOCK || qErr == ETIMEDOUT) {
+                            obs.baCommandFailedGen = genBefore;
+                            that->iwm_monterey_publish_ba(sc);
+                        }
+                    }
                     if (ctl)
                         ctl->setProperty("ITL7265TxBaState",
                             sc->sc_generation != genBefore ? "txq-fw-reset" : "txq-failed");
                 } else {
                     obs.txBaQueueEnabled = true;
-                    const bool haveStaType = isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE);
-                    const size_t staCmdSize = haveStaType ? sizeof(struct iwm_add_sta_cmd) : sizeof(struct iwm_add_sta_cmd_v7);
                     struct iwm_add_sta_cmd mcmd = {};
-                    mcmd.sta_id = kPeerStaId;
+                    mcmd.sta_id = peerStaId;
                     mcmd.mac_id_n_color = htole32(listenMac);
                     mcmd.add_modify = IWM_STA_MODE_MODIFY;
                     mcmd.modify_mask = IWM_STA_MODIFY_QUEUES | IWM_STA_MODIFY_TID_DISABLE_TX;
                     mcmd.tfd_queue_msk = htole32(1U << kAggQid);
                     mcmd.tid_disable_tx = htole16(uint16_t(~(1U << kAggTid)));
                     uint32_t mstatus = IWM_ADD_STA_SUCCESS;
-                    const int merr = that->iwm_send_cmd_pdu_status(sc, IWM_ADD_STA, staCmdSize, &mcmd, &mstatus);
-                    obs.txBaStaStatus = merr ? (0x80000000U | (uint32_t)merr) : mstatus;
+                    const int merr = that->iwm_monterey_ba_sta_cmd(sc, mcmd, genBefore, mstatus);
+                    obs.txBaStaStatus = mstatus;
                     if (ctl)
                         ctl->setProperty("ITL7265TxBaStaStatus", obs.txBaStaStatus, 32);
 
                     if (merr != 0 || sc->sc_generation != genBefore ||
                         (mstatus & IWM_ADD_STA_STATUS_MASK) != IWM_ADD_STA_SUCCESS) {
-                        obs.txBaFaulted = true;
-                        that->iwm_monterey_tx_ba_teardown(sc, false);
+                        if (sc->sc_generation == genBefore && !(sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
+                            obs.txBaFaulted = true;
+                            that->iwm_monterey_tx_ba_teardown(sc, false);
+                        }
                         if (ctl)
                             ctl->setProperty("ITL7265TxBaState",
                                 sc->sc_generation != genBefore ? "sta-mod-fw-reset" : "sta-mod-failed");
@@ -3141,9 +3233,7 @@ void ItlIwm::iwm_monterey_tx_ba_task(void *arg)
                         if (ctl)
                             ctl->setProperty("ITL7265TxBaLqErr", obs.txBaLqErr, 32);
 
-                        if (sc->sc_generation != genBefore) {
-                            obs.txBaFaulted = true;
-                            that->iwm_monterey_tx_ba_teardown(sc, false);
+                        if (sc->sc_generation != genBefore || (sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
                             if (ctl)
                                 ctl->setProperty("ITL7265TxBaState", "lq-fw-reset");
                         } else {
@@ -3156,8 +3246,9 @@ void ItlIwm::iwm_monterey_tx_ba_task(void *arg)
                                 if (!state.txReady || !state.txBaEnabled || !state.txBaQueueEnabled ||
                                     state.txBaPendingDel || state.txAmsdu.generation != self->com.sc_generation ||
                                     state.txBaAnswer.token != state.txAmsdu.token ||
-                                    state.rxBaPeerGen != self->com.sc_generation ||
-                                    memcmp(state.rxBaPeerAddr, state.txBaPeerAddr, 6))
+                                    state.baCommandFailedGen == self->com.sc_generation ||
+                                    !montereyBurstReady(state, state.txBaPeerAddr) ||
+                                    !state.peers.owns(state.txBaStaId, self->com.sc_generation, state.txBaPeerAddr))
                                     return kIOReturnNotReady;
                                 auto &ring = self->com.txq[ItlMonterey::Observer::kTxAggQid];
                                 self->observer7265.txAggSeq = uint16_t(ring.cur & 0xff);
@@ -3189,37 +3280,38 @@ void ItlIwm::iwm_monterey_tx_ba_task(void *arg)
         auto &state = self->observer7265;
         if (!__atomic_exchange_n(&state.txBaWantRequest, false, __ATOMIC_ACQ_REL) ||
             !montereyBurstReady(state, state.txBaRequestPeer) ||
-            (state.txBaActive && self->com.txq[ItlMonterey::Observer::kTxAggQid].queued))
+            state.txBaActive || state.txBaQueueEnabled || state.txBaPendingDel ||
+            state.txBaAnswerReady || state.baCommandFailedGen == self->com.sc_generation)
             return kIOReturnNotReady;
         memcpy(out, state.txBaRequestPeer, 6);
         return kIOReturnSuccess;
     };
     if (that->getMainCommandGate()->runAction(takeRequest, that, peer) == kIOReturnSuccess &&
         sc->sc_generation == genBefore && obs.txBaEnabled && !obs.txBaFaulted &&
-        obs.txReady && obs.txBaAttempts < 6 &&
-        !(obs.txBaActive && !memcmp(obs.txBaPeerAddr, peer, 6))) {
+        obs.txReady && obs.txBaAttempts < 6 && !obs.txBaActive && !obs.txBaQueueEnabled) {
         uint32_t peerStaStatus = IWM_ADD_STA_SUCCESS;
         const int peerErr = that->iwm_monterey_ensure_peer_sta(sc, peer, genBefore, &peerStaStatus);
         if (peerErr != 0 || sc->sc_generation != genBefore) {
-            obs.txBaFaulted = true;
+            // Capacity or a rejected address must not disable other peers.
             if (ctl) {
                 ctl->setProperty("ITL7265TxBaStaStatus", peerStaStatus, 32);
-                ctl->setProperty("ITL7265TxBaState", "req-peer-sta-failed");
+                ctl->setProperty("ITL7265TxBaState", peerErr == ENOSPC ? "peer-full" : "req-peer-sta-failed");
             }
         } else {
             auto sendRequest = [](OSObject *, void *arg0, void *addr, void *, void *) -> IOReturn {
                 auto *self = static_cast<ItlIwm *>(arg0);
                 auto &state = self->observer7265;
-                if (!state.txReady || !state.txBaEnabled || state.txBaActive || state.txBaAnswerReady ||
-                    !montereyBurstReady(state, addr) ||
-                    state.rxBaPeerGen != self->com.sc_generation ||
-                    memcmp(state.rxBaPeerAddr, addr, 6))
+                const auto *entry = state.peers.find(self->com.sc_generation, static_cast<const uint8_t *>(addr));
+                if (!entry || !state.txReady || !state.txBaEnabled || state.txBaActive ||
+                    state.txBaQueueEnabled || state.txBaAnswerReady || state.txBaPendingDel ||
+                    state.baCommandFailedGen == self->com.sc_generation || !montereyBurstReady(state, addr))
                     return kIOReturnNotReady;
                 uint8_t request[ItlAWDL::kAddbaResponseLength];
                 unsigned chunks = 1;
                 mbuf_t m = nullptr;
                 if (mbuf_allocpacket(MBUF_DONTWAIT, sizeof(request), &chunks, &m) || !m)
                     return kIOReturnNoMemory;
+                state.txBaStaId = entry->staId;
                 memcpy(state.txBaPeerAddr, addr, 6);
                 state.txAmsdu.begin(self->com.sc_generation, state.txBaAttempts);
                 const size_t len = ItlAWDL::buildAddbaRequest(
@@ -3241,8 +3333,11 @@ void ItlIwm::iwm_monterey_tx_ba_task(void *arg)
                 __atomic_fetch_add(&state.txBaReqsSent, 1U, __ATOMIC_RELAXED);
                 return kIOReturnSuccess;
             };
-            if (that->getMainCommandGate()->runAction(sendRequest, that, peer) == kIOReturnSuccess && ctl)
-                ctl->setProperty("ITL7265TxBaState", "addba-sent");
+            if (that->getMainCommandGate()->runAction(sendRequest, that, peer) == kIOReturnSuccess) {
+                that->iwm_monterey_publish_ba(sc);
+                if (ctl)
+                    ctl->setProperty("ITL7265TxBaState", "addba-sent");
+            }
         }
     }
 
@@ -3260,109 +3355,76 @@ void ItlIwm::iwm_monterey_rx_ba_task(void *arg)
     int s = splnet();
 
     if (!obs.standaloneActive || !obs.standaloneStaOk || (sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
-        obs.rxBaPending.clear();
-        obs.rxBaPendingDelTids = 0;
         splx(s);
         return;
     }
 
     const int genBefore = sc->sc_generation;
     constexpr uint32_t listenMac = IWM_FW_CMD_ID_AND_COLOR(0, 0);
-    constexpr uint8_t kPeerStaId = 3;
-    const bool haveStaType = isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE);
-    const size_t staCmdSize = haveStaType ? sizeof(struct iwm_add_sta_cmd) : sizeof(struct iwm_add_sta_cmd_v7);
-
-    // 1) Process any pending DELBA removals first.
-    uint8_t delMask = __atomic_exchange_n(&obs.rxBaPendingDelTids, 0, __ATOMIC_ACQ_REL);
-    if (delMask && obs.rxBaPeerStaAdded && obs.rxBaPeerGen == genBefore) {
-        for (uint8_t tid = 0; tid < 8 && sc->sc_generation == genBefore; ++tid) {
-            if (!(delMask & (1U << tid)) || !(obs.rxBaActiveTids & (1U << tid)))
+    auto takeRequest = [](OSObject *, void *arg0, void *out, void *, void *) -> IOReturn {
+        auto &state = static_cast<ItlIwm *>(arg0)->observer7265;
+        return state.rxBaPending.take(*static_cast<ItlAWDL::AddbaRequest *>(out))
+            ? kIOReturnSuccess : kIOReturnNotReady;
+    };
+    while (sc->sc_generation == genBefore && obs.standaloneActive && obs.standaloneStaOk &&
+           !(sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
+        // DELBA can arrive while the worker sleeps in a command. Apply
+        // removals to that sender only, before taking another request.
+        for (auto &entry : obs.peers.slots) {
+            if (!entry.live(genBefore))
                 continue;
-            struct iwm_add_sta_cmd dcmd = {};
-            dcmd.sta_id = kPeerStaId;
-            dcmd.mac_id_n_color = htole32(listenMac);
-            dcmd.add_modify = IWM_STA_MODE_MODIFY;
-            dcmd.remove_immediate_ba_tid = tid;
-            dcmd.modify_mask = IWM_STA_MODIFY_REMOVE_BA_TID;
-            uint32_t status = IWM_ADD_STA_SUCCESS;
-            that->iwm_send_cmd_pdu_status(sc, IWM_ADD_STA, staCmdSize, &dcmd, &status);
-            obs.rxBaActiveTids &= uint8_t(~(1U << tid));
+            const uint8_t mask = __atomic_exchange_n(&entry.pendingDelTids, 0, __ATOMIC_ACQ_REL);
+            if (!mask)
+                continue;
+            for (uint8_t tid = 0; tid < 8; ++tid)
+                if (mask & (1U << tid))
+                    that->iwm_monterey_remove_rx_tid(sc, entry, tid, genBefore);
+            that->iwm_monterey_publish_ba(sc);
         }
-    }
-
-    // 2) Process pending ADDBA requests.
-    ItlAWDL::AddbaRequest req{};
-    while (sc->sc_generation == genBefore && obs.rxBaPending.take(0, req)) {
+        ItlAWDL::AddbaRequest req{};
+        if (sc->sc_generation != genBefore ||
+            that->getMainCommandGate()->runAction(takeRequest, that, &req) != kIOReturnSuccess)
+            break;
         bool ok = false;
-        if (obs.rxBaEnabled && !obs.rxBaFaulted && req.immediate && req.tid < 8) {
-            // Do not hijack sta_id=3 from an active TX A-MPDU upload peer when another idle peer sends ADDBA.
-            const bool blockedByActiveTx = obs.txBaActive && obs.txBaQueueEnabled &&
-                memcmp(obs.txBaPeerAddr, req.peer, 6) != 0;
-            if (!blockedByActiveTx) {
+        if (obs.rxBaEnabled && !obs.rxBaFaulted && req.immediate && req.tid < 8 &&
+            obs.baCommandFailedGen != genBefore && !obs.baQuarantined) {
             uint32_t peerStatus = IWM_ADD_STA_SUCCESS;
-            const bool needPeer = !obs.rxBaPeerStaAdded || obs.rxBaPeerGen != genBefore ||
-                memcmp(obs.rxBaPeerAddr, req.peer, 6) != 0;
-            if (needPeer) {
-                const int peerErr = that->iwm_monterey_ensure_peer_sta(sc, req.peer, genBefore, &peerStatus);
-                obs.rxBaLastAddPeerStatus = peerStatus;
+            const int peerErr = that->iwm_monterey_ensure_peer_sta(sc, req.peer, genBefore, &peerStatus);
+            obs.rxBaLastAddPeerStatus = peerStatus;
+            if (ctl)
+                ctl->setProperty("ITL7265RxBaAddPeerStatus", peerStatus, 32);
+            auto *entry = obs.peers.find(genBefore, req.peer);
+            if (peerErr || !entry || sc->sc_generation != genBefore) {
                 if (ctl)
-                    ctl->setProperty("ITL7265RxBaAddPeerStatus", obs.rxBaLastAddPeerStatus, 32);
-                if (peerErr != 0 || sc->sc_generation != genBefore) {
-                    obs.rxBaFaulted = true;
-                    if (ctl)
-                        ctl->setProperty("ITL7265RxBaState",
-                            sc->sc_generation != genBefore ? "peer-sta-fw-reset" : "peer-sta-rejected");
+                    ctl->setProperty("ITL7265RxBaState", peerErr == ENOSPC ? "peer-full" : "peer-sta-rejected");
+            } else if (entry->sameAgreement(req)) {
+                // The first response may have been lost. Re-ack without
+                // restarting the reorder window or resetting sequence state.
+                ok = true;
+            } else if (!that->iwm_monterey_remove_rx_tid(sc, *entry, req.tid, genBefore)) {
+                struct iwm_add_sta_cmd bcmd = {};
+                bcmd.sta_id = entry->staId;
+                bcmd.mac_id_n_color = htole32(listenMac);
+                bcmd.add_modify = IWM_STA_MODE_MODIFY;
+                bcmd.add_immediate_ba_tid = req.tid;
+                bcmd.add_immediate_ba_ssn = htole16(req.ssn);
+                bcmd.rx_ba_window = htole16(req.window);
+                bcmd.modify_mask = IWM_STA_MODIFY_ADD_BA_TID;
+                const int berr = that->iwm_monterey_ba_sta_cmd(sc, bcmd, genBefore, obs.rxBaLastStatus);
+                if (!berr && sc->sc_generation == genBefore && entry->live(genBefore)) {
+                    entry->start(req);
+                    __atomic_fetch_add(&obs.rxBaSessions, 1U, __ATOMIC_RELAXED);
+                    ok = true;
                 }
-            }
-            if (obs.rxBaPeerStaAdded && obs.rxBaPeerGen == genBefore && sc->sc_generation == genBefore) {
-                const uint8_t tidBit = uint8_t(1U << req.tid);
-                if (obs.rxBaActiveTids & tidBit) {
-                    struct iwm_add_sta_cmd rcmd = {};
-                    rcmd.sta_id = kPeerStaId;
-                    rcmd.mac_id_n_color = htole32(listenMac);
-                    rcmd.add_modify = IWM_STA_MODE_MODIFY;
-                    rcmd.remove_immediate_ba_tid = req.tid;
-                    rcmd.modify_mask = IWM_STA_MODIFY_REMOVE_BA_TID;
-                    uint32_t rstatus = IWM_ADD_STA_SUCCESS;
-                    that->iwm_send_cmd_pdu_status(sc, IWM_ADD_STA, staCmdSize, &rcmd, &rstatus);
-                    obs.rxBaActiveTids &= uint8_t(~tidBit);
+                that->iwm_monterey_publish_ba(sc);
+                if (ctl) {
+                    ctl->setProperty("ITL7265RxBaStatus", obs.rxBaLastStatus, 32);
+                    ctl->setProperty("ITL7265RxBaState", ok ? "active" : "add-ba-declined");
                 }
-                if (sc->sc_generation == genBefore) {
-                    struct iwm_add_sta_cmd bcmd = {};
-                    bcmd.sta_id = kPeerStaId;
-                    bcmd.mac_id_n_color = htole32(listenMac);
-                    bcmd.add_modify = IWM_STA_MODE_MODIFY;
-                    bcmd.add_immediate_ba_tid = req.tid;
-                    bcmd.add_immediate_ba_ssn = htole16(req.ssn);
-                    bcmd.rx_ba_window = htole16(req.window);
-                    bcmd.modify_mask = IWM_STA_MODIFY_ADD_BA_TID;
-                    uint32_t bstatus = IWM_ADD_STA_SUCCESS;
-                    const int berr = that->iwm_send_cmd_pdu_status(sc, IWM_ADD_STA, staCmdSize, &bcmd, &bstatus);
-                    obs.rxBaLastStatus = berr ? (0x80000000U | (uint32_t)berr) : bstatus;
-                    if (ctl)
-                        ctl->setProperty("ITL7265RxBaStatus", obs.rxBaLastStatus, 32);
-                    if (sc->sc_generation != genBefore) {
-                        obs.rxBaFaulted = true;
-                        if (ctl)
-                            ctl->setProperty("ITL7265RxBaState", "add-ba-fw-reset");
-                    } else if (berr == 0 && (bstatus & IWM_ADD_STA_STATUS_MASK) == IWM_ADD_STA_SUCCESS) {
-                        obs.rxBaActiveTids |= tidBit;
-                        obs.rxLastSeqValid &= uint8_t(~tidBit);
-                        __atomic_fetch_add(&obs.rxBaSessions, 1U, __ATOMIC_RELAXED);
-                        ok = true;
-                        if (ctl) {
-                            ctl->setProperty("ITL7265RxBaState", "active");
-                            ctl->setProperty("ITL7265RxBaActiveTids", (uint32_t)obs.rxBaActiveTids, 32);
-                        }
-                    } else if (ctl) {
-                        ctl->setProperty("ITL7265RxBaState", "add-ba-declined");
-                    }
-                }
-            }
             }
         }
         // Always send an ADDBA Response (accept or decline) if firmware is still healthy.
-        if (sc->sc_generation == genBefore && obs.txReady) {
+        if (sc->sc_generation == genBefore && obs.txReady && !(sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
             uint8_t resp[ItlAWDL::kAddbaResponseLength];
             const size_t rlen = ItlAWDL::buildAddbaResponse(
                 resp, sizeof(resp), req, obs.awdlAddr, ++obs.rxBaSeq,
@@ -3582,7 +3644,8 @@ void ItlIwm::iwm_monterey_listen_task(void *arg)
             return;
         } else if (cmdCtl == 105 || cmdCtl == 106) {
             // Live toggle RX Block Ack (A-MPDU receive): 105=on, 106=off.
-            const bool en = cmdCtl == 105;
+            const bool en = cmdCtl == 105 && !that->observer7265.baQuarantined &&
+                that->observer7265.baCommandFailedGen != sc->sc_generation;
             that->observer7265.rxBaEnabled = en;
             if (en)
                 that->observer7265.rxBaFaulted = false;
@@ -3592,7 +3655,8 @@ void ItlIwm::iwm_monterey_listen_task(void *arg)
             return;
         } else if (cmdCtl == 107 || cmdCtl == 108) {
             // Live toggle TX Block Ack (A-MPDU upload): 107=on, 108=off.
-            const bool en = cmdCtl == 107;
+            const bool en = cmdCtl == 107 && !that->observer7265.baQuarantined &&
+                that->observer7265.baCommandFailedGen != sc->sc_generation;
             that->observer7265.txBaEnabled = en;
             if (en) {
                 that->observer7265.txBaFaulted = false;

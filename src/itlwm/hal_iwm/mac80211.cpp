@@ -1259,7 +1259,9 @@ iwm_rx_tx_ba_notif(struct iwm_softc *sc, struct iwm_rx_packet *pkt, struct iwm_r
     if (iwm_rx_packet_payload_len(pkt) >= sizeof(*ba_notif) &&
         observer7265.txBaQueueEnabled &&
         observer7265.standaloneGen == sc->sc_generation &&
-        ba_notif->sta_id == ItlMonterey::Observer::kPeerStaId &&
+        ba_notif->sta_id == observer7265.txBaStaId &&
+        ba_notif->tid == ItlMonterey::Observer::kTxAggTid &&
+        observer7265.peers.owns(observer7265.txBaStaId, sc->sc_generation, observer7265.txBaPeerAddr) &&
         le16toh(ba_notif->scd_flow) == ItlMonterey::Observer::kTxAggQid) {
         iwm_monterey_ba_notif(sc, ba_notif);
         return;
@@ -4912,6 +4914,8 @@ iwm_stop(struct _ifnet *ifp)
     observer7265.txBaQueueEnabled = false;
     observer7265.txBaAnswerReady = false;
     observer7265.txBaWantRequest = false;
+    observer7265.txBaStaId = ItlMonterey::BaPeer::kInvalid;
+    observer7265.rxBaPending.clear();
     observer7265.txBaPendingDel = ItlMonterey::Observer::kBaKeep;
     observer7265.txBurst.reset();
     observer7265.txBaAttempts = 0;
@@ -4921,6 +4925,8 @@ iwm_stop(struct _ifnet *ifp)
     observer7265.standaloneAttempted = 0;
     observer7265.standaloneTicks = 0;
     observer7265.txReady = false;
+    iwm_del_task(sc, sc->sc_nswq, &txBaTask7265);
+    iwm_del_task(sc, sc->sc_nswq, &rxBaTask7265);
     iwm_del_task(sc, sc->sc_nswq, &standaloneTask7265);
     iwm_del_task(sc, sc->sc_nswq, &listenTask7265);
 #endif
@@ -5014,9 +5020,9 @@ bool ItlIwm::montereyAwdlTryPair(mbuf_t first, mbuf_t second)
 
     auto &obs = observer7265;
     if (!obs.txAmsdu.canSend(com.sc_generation) || !obs.txBaActive || !obs.txBaQueueEnabled ||
-        !obs.rxBaPeerStaAdded || obs.standaloneMacMode != 4 ||
+        obs.standaloneMacMode != 4 ||
         !obs.txBaEnabled || obs.txBaFaulted || !obs.txReady || !obs.standaloneActive ||
-        obs.rxBaPeerGen != com.sc_generation || memcmp(obs.rxBaPeerAddr, obs.txBaPeerAddr, 6) ||
+        !obs.peers.owns(obs.txBaStaId, com.sc_generation, obs.txBaPeerAddr) ||
         !first || !second || mbuf_next(first) || mbuf_next(second))
         return false;
     const uint8_t *frames[] = {static_cast<const uint8_t *>(mbuf_data(first)),
@@ -5102,7 +5108,12 @@ int ItlIwm::montereyAwdlTxSubmit(mbuf_t packet)
     bool useTxAgg = false;
     uint16_t txAggSeqToUse = 0;
 
-    if (isBulkUnicast && standalone && observer7265.txBaEnabled && !observer7265.txBaFaulted) {
+    // The radio has one TX aggregation queue. A second destination uses
+    // ordinary q5 without resetting the active owner's burst or taking q10.
+    const bool txPinned = observer7265.txBaActive || observer7265.txBaQueueEnabled;
+    if (isBulkUnicast && standalone && observer7265.txBaEnabled && !observer7265.txBaFaulted &&
+        observer7265.baCommandFailedGen != sc->sc_generation &&
+        (!txPinned || !memcmp(observer7265.txBaPeerAddr, frameBytes + 4, 6))) {
         auto &burst = observer7265.txBurst;
         const uint64_t nowUS = iwmAwdlTxUptimeUS();
         if (memcmp(observer7265.txBulkPeerAddr, frameBytes + 4, 6) != 0) {
@@ -5115,8 +5126,8 @@ int ItlIwm::montereyAwdlTxSubmit(mbuf_t packet)
             __atomic_fetch_add(&observer7265.txBaWarmupFrames, 1U, __ATOMIC_RELAXED);
 
         const bool peerMatchesActive = observer7265.txBaActive && observer7265.txBaQueueEnabled &&
-            memcmp(observer7265.txBaPeerAddr, frameBytes + 4, 6) == 0;
-        if (!peerMatchesActive && sustained && observer7265.txBaAttempts < 6 &&
+            observer7265.peers.owns(observer7265.txBaStaId, sc->sc_generation, frameBytes + 4);
+        if (!txPinned && sustained && observer7265.txBaAttempts < 6 &&
             !__atomic_load_n(&observer7265.txBaPendingDel, __ATOMIC_ACQUIRE)) {
             const unsigned tickNow = __atomic_load_n(&observer7265.watchdogTicks, __ATOMIC_RELAXED);
             if (tickNow - observer7265.txBaLastTryTick >= 3U) {
@@ -5256,7 +5267,7 @@ int ItlIwm::montereyAwdlTxSubmit(mbuf_t packet)
     const int err = useTxAgg
         ? iwm_tx(sc, packet, node, EDCA_AC_BE, rateIndex, effectiveAnt, 0,
                  true, false, rateFlagsOverride,
-                 ItlMonterey::Observer::kTxAggQid, ItlMonterey::Observer::kPeerStaId,
+                 ItlMonterey::Observer::kTxAggQid, observer7265.txBaStaId,
                  observer7265.txBaUseLqTable)
         : iwm_tx(sc, packet, node, EDCA_AC_BE, rateIndex, effectiveAnt, 0,
                  false, false, rateFlagsOverride);
@@ -5283,7 +5294,8 @@ unsigned ItlIwm::montereyAwdlTxFreeDataSlots(bool *allowPair)
         return 0U;
     const int queued = __atomic_load_n(&sc->txq[qid].queued, __ATOMIC_ACQUIRE);
     unsigned freeSlots = queued < 80 ? (unsigned)(80 - queued) : 0U;
-    if (observer7265.txBaActive && observer7265.txBaQueueEnabled) {
+    if (observer7265.txBaActive && observer7265.txBaQueueEnabled &&
+        observer7265.baCommandFailedGen != sc->sc_generation) {
         const int aggQueued = __atomic_load_n(&sc->txq[ItlMonterey::Observer::kTxAggQid].queued, __ATOMIC_ACQUIRE);
         const unsigned window = observer7265.txBaWindow;
         const unsigned aggFree = unsigned(aggQueued) < window ? window - unsigned(aggQueued) : 0U;
@@ -5399,7 +5411,7 @@ void ItlIwm::iwm_monterey_ba_notif(struct iwm_softc *sc, struct iwm_ba_notif *ba
         else
             __atomic_fetch_add(&observer7265.txOk, 1U, __ATOMIC_RELAXED);
         --ring.queued;
-        iwm_reset_sched(sc, ring.qid, slot, ItlMonterey::Observer::kPeerStaId);
+        iwm_reset_sched(sc, ring.qid, slot, observer7265.txBaStaId);
         iwm_txd_done(sc, &entry);
     }
 
@@ -5445,7 +5457,7 @@ void ItlIwm::iwm_monterey_tx_agg_single_complete(struct iwm_softc *sc, struct iw
             }
         }
         --ring.queued;
-        iwm_reset_sched(sc, ring.qid, slot, ItlMonterey::Observer::kPeerStaId);
+        iwm_reset_sched(sc, ring.qid, slot, observer7265.txBaStaId);
         iwm_txd_done(sc, &entry);
     }
 
@@ -6055,11 +6067,15 @@ iwm_desc_lookup(uint32_t num)
 void ItlIwm::iwm_monterey_fault(struct iwm_softc *sc, const char *reason, bool readErrTable)
 {
     observer7265.lastResetReason = reason ? reason : "unknown";
+    bool peerStaAssert = false;
     if (readErrTable && sc) {
         uint32_t base = sc->sc_uc.uc_error_event_table;
         if (base >= 0x800000) {
             struct iwm_error_event_table table = {};
             if (iwm_read_mem(sc, base, &table, sizeof(table) / sizeof(uint32_t)) == 0 && table.valid) {
+                peerStaAssert = reason && !strcmp(reason, "fw-sw-err-legacy") &&
+                    table.error_id == 0x2073 && ItlMonterey::BaPeers::validId(table.data1) &&
+                    (table.hcmd & 0xffU) == IWM_ADD_STA;
                 observer7265.fwErrId = table.error_id;
                 observer7265.fwErrBlink2 = table.blink2;
                 observer7265.fwErrIlink1 = table.ilink1;
@@ -6081,8 +6097,18 @@ void ItlIwm::iwm_monterey_fault(struct iwm_softc *sc, const char *reason, bool r
         observer7265.standaloneAttempted) {
         ++observer7265.standaloneFaults;
         if (!observer7265.txDisabled && observer7265.standaloneFaults == 1) {
-            // First standalone fault (likely TX ADD_STA): fall back once to RX-only standalone.
-            observer7265.txDisabled = true;
+            // A peer ADD_STA assert does not implicate the base station.
+            // After the usual firmware restart allow plain q5 traffic, and
+            // quarantine BA for this boot. Other faults retain RX-only mode.
+            if (peerStaAssert) {
+                observer7265.baQuarantined = true;
+                observer7265.rxBaEnabled = false;
+                observer7265.txBaEnabled = false;
+                observer7265.txBaActive = false;
+                observer7265.txAmsdu.clear();
+            } else {
+                observer7265.txDisabled = true;
+            }
             observer7265.standaloneActive = false;
             observer7265.standaloneStaOk = false;
             observer7265.standaloneBoundChan = 0;

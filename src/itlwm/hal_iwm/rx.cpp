@@ -660,11 +660,12 @@ iwm_rx_mpdu(struct iwm_softc *sc, mbuf_t m, void *pktdata,
                     const uint32_t reason = uint32_t(framePtr[28] | (uint16_t(framePtr[29]) << 8));
                     __atomic_store_n(&observer7265.txBaLastDelbaReason, reason, __ATOMIC_RELAXED);
                 }
-                if (peerWasSender && delTid < 8 && observer7265.rxBaPeerStaAdded &&
-                    observer7265.rxBaPeerGen == sc->sc_generation &&
-                    !memcmp(framePtr + 10, observer7265.rxBaPeerAddr, 6)) {
-                    __atomic_fetch_or(&observer7265.rxBaPendingDelTids, uint8_t(1U << delTid), __ATOMIC_ACQ_REL);
-                    iwm_add_task(sc, sc->sc_nswq, &rxBaTask7265);
+                if (peerWasSender && delTid < 8) {
+                    observer7265.rxBaPending.discard(framePtr + 10, delTid);
+                    if (auto *entry = observer7265.peers.find(sc->sc_generation, framePtr + 10)) {
+                        __atomic_fetch_or(&entry->pendingDelTids, uint8_t(1U << delTid), __ATOMIC_ACQ_REL);
+                        iwm_add_task(sc, sc->sc_nswq, &rxBaTask7265);
+                    }
                 } else if (!peerWasSender && delTid == ItlMonterey::Observer::kTxAggTid &&
                            observer7265.txBaQueueEnabled &&
                            memcmp(framePtr + 10, observer7265.txBaPeerAddr, 6) == 0) {
@@ -688,23 +689,15 @@ iwm_rx_mpdu(struct iwm_softc *sc, mbuf_t m, void *pktdata,
             } else {
                 __atomic_fetch_add(&observer7265.rxUcastData, 1U, __ATOMIC_RELAXED);
                 __atomic_store_n(&observer7265.rxLastRateFlags, le32toh(phy_info->rate_n_flags), __ATOMIC_RELAXED);
-                if (observer7265.rxBaActiveTids && framePtr[0] == 0x88 && rxLen >= 26 &&
-                    memcmp(framePtr + 10, observer7265.rxBaPeerAddr, 6) == 0) {
-                    const unsigned tid = framePtr[24] & 7U;
+                if (framePtr[0] == 0x88 && rxLen >= 26) {
+                    auto *rxPeer = observer7265.peers.find(sc->sc_generation, framePtr + 10);
+                    const unsigned tid = framePtr[24] & 15U;
                     const uint16_t seq = uint16_t((framePtr[22] | (uint16_t(framePtr[23]) << 8)) >> 4);
-                    const bool isRetry = (framePtr[1] & 0x08) != 0;
-                    const uint8_t tidBit = uint8_t(1U << tid);
-                    // Only filter true 802.11 consecutive duplicate retries (isRetry == true and same seq).
-                    // Never drop fresh (isRetry == false) frames: a stale bitmap bit would silently drop
-                    // genuine TCP ACKs and trigger 1s+ TCP RTO stalls.
-                    if (isRetry && (observer7265.rxLastSeqValid & tidBit) &&
-                        observer7265.rxLastSeq[tid] == seq) {
+                    if (rxPeer && rxPeer->duplicate(tid, seq, (framePtr[1] & 0x08) != 0)) {
                         __atomic_fetch_add(&observer7265.rxDupDropped, 1U, __ATOMIC_RELAXED);
                         mbuf_freem(m);
                         return;
                     }
-                    observer7265.rxLastSeq[tid] = seq;
-                    observer7265.rxLastSeqValid |= tidBit;
                 }
             }
             const auto peer = observer7265.linkStats.peerIndex(framePtr + 10, false);

@@ -525,6 +525,9 @@ public:
     static void iwm_monterey_tx_ba_task(void *arg);
     void iwm_monterey_tx_ba_teardown(struct iwm_softc *sc, bool sendDelba = false, bool willRemoveSta = false);
     int iwm_monterey_ensure_peer_sta(struct iwm_softc *sc, const uint8_t peer[6], int genBefore, uint32_t *outStatus);
+    int iwm_monterey_ba_sta_cmd(struct iwm_softc *sc, struct iwm_add_sta_cmd &cmd, int gen, uint32_t &status);
+    int iwm_monterey_remove_rx_tid(struct iwm_softc *sc, ItlMonterey::BaPeer &entry, uint8_t tid, int gen);
+    void iwm_monterey_publish_ba(struct iwm_softc *sc);
     int iwm_monterey_send_peer_lq(struct iwm_softc *sc);
     void iwm_monterey_standalone_leave(struct iwm_softc *sc);
     uint8_t montereyAwdlChannel();
