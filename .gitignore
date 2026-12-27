@@ -1,0 +1,17 @@
+# This working directory also holds local EFI backups and diagnostics.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/build-monterey.sh
+!/src/
+!/BT7265AirDropAdv/
+**/.DS_Store
+**/__pycache__/
+**/build/
+**/*.kext/
+**/*.log
+**/*.pcap*
+**/*.tgz
+**/*.zip
+**/*.tar.gz
