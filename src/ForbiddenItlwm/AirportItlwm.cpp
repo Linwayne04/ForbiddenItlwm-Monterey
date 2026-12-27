@@ -17,12 +17,14 @@
 #include <AWDLDataFrame.hpp>
 #include <AWDLLocalSchedule.hpp>
 #include <AWDLPeerProbe.hpp>
+#include <MontereyTxAmsdu.hpp>
 #include <libkern/version.h>
 extern int itlMontereyTransmitAwdlFrame(ItlHalService *hal, mbuf_t packet);
 extern uint8_t itlMontereyAwdlChannel(ItlHalService *hal);
 extern unsigned itlMontereyAwdlTxFreeDataSlots(ItlHalService *hal);
 extern void itlMontereyAwdlSetBackpressured(ItlHalService *hal, bool backpressured);
 extern bool itlMontereyPeerPacingEnabled();
+extern bool itlMontereyTryAwdlPair(ItlHalService *hal, mbuf_t first, mbuf_t second);
 
 static uint64_t montereyUptimeUS()
 {
@@ -1180,8 +1182,6 @@ requestPacketTx(void *object, UInt )
                     setProperty("ITL7265ReqTxBackpressure", (uint32_t)awdlReqTxBackpressure, 32);
                 return;
             }
-            static constexpr uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
-            static constexpr uint8_t kAwdlSnap[8] = {0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00};
             unsigned lastBatch = 0;
             unsigned lastDequeued = 0;
             for (int pass = 0; pass < 3 && freeSlots > 0; ++pass) {
@@ -1198,74 +1198,43 @@ requestPacketTx(void *object, UInt )
                 interface->dequeueTxPackets(&request);
                 unsigned dequeuedNow = 0;
                 for (int i = 0; i < 8; ++i) {
-                    mbuf_t m = request.bufs[i];
-                    while (m) {
+                    // Only look ahead inside this dequeued list. Never wait for a
+                    // second frame, cross a traffic class or retain a source mbuf.
+                    mbuf_t pending = nullptr;
+                    mbuf_t pendingSource = nullptr;
+                    auto complete = [&](mbuf_t source, int err) {
+                        if (err)
+                            ++awdlReqTxDrop;
+                        interface->reportTransmitStatus(source, err ? kIOReturnError : kIOReturnSuccess, NULL);
+                    };
+                    for (mbuf_t m = request.bufs[i]; m; ) {
                         ++dequeuedNow;
                         ++awdlReqTxDeq;
                         mbuf_t next = mbuf_nextpkt(m);
                         mbuf_setnextpkt(m, NULL);
-                        int txErr = EINVAL;
-                        const size_t ethLen = mbuf_pkthdr_len(m);
-                        if (ethLen >= 30 && ethLen <= 1600) {
-                            uint8_t ethBuf[1600];
-                            if (mbuf_copydata(m, 0, ethLen, ethBuf) == 0) {
-                                if (memcmp(ethBuf + 14, kAwdlSnap, sizeof(kAwdlSnap)) == 0) {
-                                    ++awdlReqTxSnap;
-                                    const size_t payloadLen = ethLen - 14;
-                                    const size_t totalLen = 24 + payloadLen;
-                                    unsigned int maxChunks = 1;
-                                    mbuf_t tx = nullptr;
-                                    if (mbuf_allocpacket(MBUF_DONTWAIT, totalLen + 2, &maxChunks, &tx) == 0 && tx) {
-                                        auto *out = static_cast<uint8_t *>(mbuf_data(tx));
-                                        memset(out, 0, 24);
-                                        out[0] = 0x08;
-                                        out[1] = 0x00;
-                                        memcpy(out + 4, ethBuf, 6);
-                                        memcpy(out + 10, localAddr, 6);
-                                        memcpy(out + 16, kAwdlBssid, 6);
-                                        memcpy(out + 24, ethBuf + 14, payloadLen);
-                                        mbuf_setlen(tx, totalLen);
-                                        mbuf_pkthdr_setlen(tx, totalLen);
-                                        txErr = transmitAwdlData(tx);
-                                    } else {
-                                        txErr = ENOBUFS;
-                                    }
-                                } else if (ethLen >= 54 && ethBuf[12] == 0x86 && ethBuf[13] == 0xdd) {
-                                    ++awdlReqTxEth;
-                                    const size_t ipLen = ethLen - 14;
-                                    const size_t maxFrame = 24 + 16 + ipLen;
-                                    unsigned int maxChunks = 1;
-                                    mbuf_t tx = nullptr;
-                                    if (mbuf_allocpacket(MBUF_DONTWAIT, maxFrame, &maxChunks, &tx) == 0 && tx) {
-                                        auto *out = static_cast<uint8_t *>(mbuf_data(tx));
-                                        memset(out, 0, 24);
-                                        out[0] = 0x08;
-                                        out[1] = 0x00;
-                                        memcpy(out + 4, ethBuf, 6);
-                                        memcpy(out + 10, localAddr, 6);
-                                        memcpy(out + 16, kAwdlBssid, 6);
-                                        size_t payloadWritten = 0;
-                                        if (ItlAWDL::buildIPv6DataPayload(ethBuf + 14, ipLen, awdlDataSeq++,
-                                                out + 24, maxFrame - 24, &payloadWritten) == ItlAWDL::BuildResult::Ready) {
-                                            mbuf_setlen(tx, 24 + payloadWritten);
-                                            mbuf_pkthdr_setlen(tx, 24 + payloadWritten);
-                                            txErr = transmitAwdlData(tx);
-                                        } else {
-                                            mbuf_freem(tx);
-                                        }
-                                    } else {
-                                        txErr = ENOBUFS;
-                                    }
-                                } else {
-                                    ++awdlReqTxDrop;
-                                }
-                            } else {
-                                ++awdlReqTxDrop;
+                        mbuf_t tx = prepareAwdlData(m, localAddr);
+                        const bool bulk = tx && mbuf_len(tx) > ItlMonterey::kTxBulkThreshold &&
+                            !(static_cast<const uint8_t *>(mbuf_data(tx))[4] & 1) &&
+                            !itlMontereyPeerPacingEnabled();
+                        if (pending) {
+                            if (bulk && itlMontereyTryAwdlPair(fHalService, pending, tx)) {
+                                mbuf_freem(pending);
+                                mbuf_freem(tx);
+                                complete(pendingSource, 0);
+                                complete(m, 0);
+                                pending = nullptr;
+                                m = next;
+                                continue;
                             }
-                        } else {
-                            ++awdlReqTxDrop;
+                            complete(pendingSource, transmitAwdlData(pending));
+                            pending = nullptr;
                         }
-                        interface->reportTransmitStatus(m, txErr ? kIOReturnError : kIOReturnSuccess, NULL);
+                        if (bulk && next) {
+                            pending = tx;
+                            pendingSource = m;
+                        } else {
+                            complete(m, tx ? transmitAwdlData(tx) : EINVAL);
+                        }
                         m = next;
                     }
                 }
@@ -1366,6 +1335,49 @@ void AirportItlwm::noteAwdlPeerTiming(const uint8_t *frame, size_t length, uint8
     ++awdlPaceScheduleSamples;
     if (awdlPaceScheduleSamples == 1 || awdlPaceScheduleSamples % 16 == 0)
         setProperty("ITL7265PeerTimingSamples", (uint32_t)awdlPaceScheduleSamples, 32);
+}
+
+// Normalize both native 802.3/SNAP and plain Ethernet IPv6 before pairing.
+// Reserve two bytes for the single-MSDU QoS path if the pair cannot be sent.
+mbuf_t AirportItlwm::prepareAwdlData(mbuf_t source, const uint8_t localAddr[6])
+{
+    static constexpr uint8_t bssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+    static constexpr uint8_t snap[8] = {0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00};
+    uint8_t ethernet[1600];
+    const size_t len = mbuf_pkthdr_len(source);
+    if (len < 30 || len > sizeof(ethernet) || mbuf_copydata(source, 0, len, ethernet))
+        return nullptr;
+    const bool encapsulated = memcmp(ethernet + 14, snap, sizeof(snap)) == 0;
+    if (!encapsulated && (len < 54 || ethernet[12] != 0x86 || ethernet[13] != 0xdd))
+        return nullptr;
+
+    const size_t bodyLen = len - 14;
+    const size_t payloadLen = bodyLen + (encapsulated ? 0 : 16);
+    unsigned chunks = 1;
+    mbuf_t tx = nullptr;
+    if (mbuf_allocpacket(MBUF_DONTWAIT, 26 + payloadLen, &chunks, &tx) || !tx)
+        return nullptr;
+    auto *out = static_cast<uint8_t *>(mbuf_data(tx));
+    memset(out, 0, 24);
+    out[0] = 0x08;
+    memcpy(out + 4, ethernet, 6);
+    memcpy(out + 10, localAddr, 6);
+    memcpy(out + 16, bssid, 6);
+    if (encapsulated) {
+        ++awdlReqTxSnap;
+        memcpy(out + 24, ethernet + 14, payloadLen);
+    } else {
+        ++awdlReqTxEth;
+        size_t written = 0;
+        if (ItlAWDL::buildIPv6DataPayload(ethernet + 14, bodyLen, awdlDataSeq++,
+                out + 24, payloadLen, &written) != ItlAWDL::BuildResult::Ready || written != payloadLen) {
+            mbuf_freem(tx);
+            return nullptr;
+        }
+    }
+    mbuf_setlen(tx, 24 + payloadLen);
+    mbuf_pkthdr_setlen(tx, 24 + payloadLen);
+    return tx;
 }
 
 int AirportItlwm::transmitAwdlData(mbuf_t packet)

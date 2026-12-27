@@ -10,7 +10,7 @@ def run(*args):
     return subprocess.check_output(args, text=True)
 
 project = Path(__file__).resolve().parents[2]
-probe = Path(sys.argv[1]) if len(sys.argv) > 1 else project / "probe-0.9.10-tx-budget/Monterey7265Probe.kext"
+probe = Path(sys.argv[1]) if len(sys.argv) > 1 else project / "build/Monterey7265Probe.kext"
 bundle = probe / "Contents"
 info = plistlib.loads((bundle / "Info.plist").read_bytes())
 version = info["CFBundleVersion"]
@@ -22,7 +22,10 @@ print(run("sysctl", "-n", "kern.boottime").strip())
 print(f"Expected {version} {uuid}")
 print("Loaded", match.strip() if match else "absent")
 print("AWDL", next((line for line in run("ifconfig").splitlines() if line.startswith("awdl0:")), "absent"))
-keys = ("ProbeVersion", "PeerTlvOk", "PeerTlvLen", "PsfSent", "RxAwdlFwd",
+keys = ("ProbeVersion", "StandaloneState", "ActualPhyChan", "ActualPhyBw",
+        "TxBaState", "TxAmsduEnabled", "TxAmsduAgreed", "TxAmsduPairs", "TxAmsduFallback",
+        "TxAggSub", "TxAggMax", "TxAggBaAcked", "TxAggBaTxed", "TxAggStalls",
+        "RxAmsduSub", "RxDupDropped", "LastResetReason", "PeerTlvOk", "PeerTlvLen", "PsfSent", "RxAwdlFwd",
         "RxDataFwd", "TxDataSub", "TxDataOk", "TxDataFail", "SwErrCount", "PeerCachePosted", "PeerCachePostFailed", "UnicastRateMbps", "TxDataRetryLimit", "StandaloneChan", "AwStartSent", "PeerTimingSamples", "PaceQueued", "PaceSubmitted", "PaceDropped", "BroadcastMICaptured", "BroadcastMISent", "UnicastMICaptured", "UnicastMISent", "NativeMIRejected", "AntennaOverride", "PeerLinkStats", "UnicastCompletions", "UnicastAckMisses", "UnicastBtKills", "UnicastAirUS", "ShortUnicastBudget")
 registry = run("ioreg", "-r", "-c", "AirportItlwm", "-d", "1")
 for key in keys:

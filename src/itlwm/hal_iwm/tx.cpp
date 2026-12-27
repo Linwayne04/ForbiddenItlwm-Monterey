@@ -252,6 +252,10 @@ iwm_alloc_tx_ring(iwm_softc *sc, struct iwm_tx_ring *ring, int qid)
             nsegments = 1;
         } else {
             mapsize = MCLBYTES;
+#ifdef ITL_MONTEREY_PASSIVE
+            if (qid == ItlMonterey::Observer::kTxAggQid)
+                mapsize = ItlMonterey::kTxAmsduBytes;
+#endif
             nsegments = IWM_NUM_OF_TBS - 2;
         }
         err = bus_dmamap_create(sc->sc_dmat, mapsize,

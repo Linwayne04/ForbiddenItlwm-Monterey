@@ -157,7 +157,7 @@ attach(IOPCIDevice *device)
 #endif
 #ifdef ITL_MONTEREY_PASSIVE
     if (auto *ctl = getController()) {
-        ctl->setProperty("ITL7265ProbeVersion", (uint32_t)35, 32);
+        ctl->setProperty("ITL7265ProbeVersion", (uint32_t)36, 32);
         ctl->setProperty("ITL7265ListenMode", (uint32_t)0, 32);
         ctl->setProperty("ITL7265DualMacFailed", (uint32_t)0, 32);
         ctl->setProperty("ITL7265SingleMacErr", (uint32_t)0, 32);
@@ -192,6 +192,10 @@ attach(IOPCIDevice *device)
         ctl->setProperty("ITL7265TxBaEnabled", (uint32_t)1, 32);
         ctl->setProperty("ITL7265TxBaUseLq", (uint32_t)1, 32);
         ctl->setProperty("ITL7265TxBaState", "idle");
+        ctl->setProperty("ITL7265TxAmsduEnabled", (uint32_t)1, 32);
+        ctl->setProperty("ITL7265TxAmsduAgreed", (uint32_t)0, 32);
+        ctl->setProperty("ITL7265TxAmsduPairs", (uint32_t)0, 32);
+        ctl->setProperty("ITL7265TxAmsduFallback", (uint32_t)0, 32);
         ctl->setProperty("ITL7265PhyBw", (uint32_t)80, 32);
         ctl->setProperty("ITL7265RxLastRateFlags", (uint32_t)0, 32);
         ctl->setProperty("ITL7265TxLastRateFlags", (uint32_t)0, 32);
@@ -2221,6 +2225,12 @@ int itlMontereyTransmitAwdlFrame(ItlHalService *hal, mbuf_t packet)
     return iwm->montereyAwdlTxSubmit(packet);
 }
 
+bool itlMontereyTryAwdlPair(ItlHalService *hal, mbuf_t first, mbuf_t second)
+{
+    auto *iwm = OSDynamicCast(ItlIwm, hal);
+    return iwm && iwm->montereyAwdlTryPair(first, second);
+}
+
 unsigned itlMontereyAwdlTxFreeDataSlots(ItlHalService *hal)
 {
     ItlIwm *iwm = OSDynamicCast(ItlIwm, hal);
@@ -2759,6 +2769,8 @@ void ItlIwm::iwm_monterey_tx_ba_teardown(struct iwm_softc *sc, bool sendDelba, b
     auto stopActive = [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
         auto *self = static_cast<ItlIwm *>(arg0);
         self->observer7265.txBaActive = false;
+        self->observer7265.txAmsdu.clear();
+        __atomic_store_n(&self->observer7265.txBaAnswerReady, false, __ATOMIC_RELEASE);
         return kIOReturnSuccess;
     };
     if (getMainWorkLoop()->inGate())
@@ -3041,12 +3053,13 @@ void ItlIwm::iwm_monterey_tx_ba_task(void *arg)
     // 2) Handle received ADDBA Response from peer.
     if (__atomic_exchange_n(&obs.txBaAnswerReady, false, __ATOMIC_ACQ_REL) &&
         sc->sc_generation == genBefore) {
+        const auto answer = obs.txBaAnswer;
         if (ctl)
-            ctl->setProperty("ITL7265TxBaAnsStatus", (uint32_t)obs.txBaAnswerStatus, 32);
+            ctl->setProperty("ITL7265TxBaAnsStatus", (uint32_t)answer.status, 32);
         if (!obs.txBaEnabled || obs.txBaFaulted) {
             // Ignore while disabled or faulted.
-        } else if (obs.txBaAnswerStatus != 0 || !obs.txBaAnswerImmediate ||
-                   memcmp(obs.txBaAnswerPeer, obs.txBaPeerAddr, 6) != 0) {
+        } else if (answer.status != 0 || !answer.immediate || !answer.window ||
+                   answer.token != obs.txAmsdu.token || obs.txAmsdu.generation != genBefore) {
             if (ctl)
                 ctl->setProperty("ITL7265TxBaState", "peer-declined");
         } else {
@@ -3124,7 +3137,10 @@ void ItlIwm::iwm_monterey_tx_ba_task(void *arg)
                                 __atomic_store_n(&self->observer7265.txAggLastProgressTicks,
                                     __atomic_load_n(&self->observer7265.watchdogTicks, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
                                 self->observer7265.txAggStallSinceTick = 0;
-                                self->observer7265.txBaActive = true;
+                                auto &state = self->observer7265;
+                                state.txBaWindow = MIN(unsigned(state.txBaAnswer.window),
+                                                       unsigned(ItlMonterey::Observer::kTxAggWindow));
+                                state.txBaActive = true;
                                 return kIOReturnSuccess;
                             }, that);
                             if (ctl)
@@ -3136,16 +3152,24 @@ void ItlIwm::iwm_monterey_tx_ba_task(void *arg)
         }
     }
 
-    // 3) Send ADDBA Request if requested by bulk TX path.
-    if (__atomic_exchange_n(&obs.txBaWantRequest, false, __ATOMIC_ACQ_REL) &&
+    // Keep the active peer pinned until its queue has been drained. The
+    // workloop may see a second destination while firmware commands sleep.
+    uint8_t peer[6] = {};
+    auto takeRequest = [](OSObject *, void *arg0, void *out, void *, void *) -> IOReturn {
+        auto *self = static_cast<ItlIwm *>(arg0);
+        auto &state = self->observer7265;
+        if (!__atomic_exchange_n(&state.txBaWantRequest, false, __ATOMIC_ACQ_REL) ||
+            (state.txBaActive && self->com.txq[ItlMonterey::Observer::kTxAggQid].queued))
+            return kIOReturnNotReady;
+        memcpy(out, state.txBaRequestPeer, 6);
+        return kIOReturnSuccess;
+    };
+    if (that->getMainCommandGate()->runAction(takeRequest, that, peer) == kIOReturnSuccess &&
         sc->sc_generation == genBefore && obs.txBaEnabled && !obs.txBaFaulted &&
-        obs.txReady && obs.txBaAttempts < 6) {
-        if (obs.txBaActive && memcmp(obs.txBaPeerAddr, obs.rxBaPeerAddr, 6) == 0) {
-            splx(s);
-            return;
-        }
+        obs.txReady && obs.txBaAttempts < 6 &&
+        !(obs.txBaActive && !memcmp(obs.txBaPeerAddr, peer, 6))) {
         uint32_t peerStaStatus = IWM_ADD_STA_SUCCESS;
-        const int peerErr = that->iwm_monterey_ensure_peer_sta(sc, obs.txBaPeerAddr, genBefore, &peerStaStatus);
+        const int peerErr = that->iwm_monterey_ensure_peer_sta(sc, peer, genBefore, &peerStaStatus);
         if (peerErr != 0 || sc->sc_generation != genBefore) {
             obs.txBaFaulted = true;
             if (ctl) {
@@ -3153,25 +3177,41 @@ void ItlIwm::iwm_monterey_tx_ba_task(void *arg)
                 ctl->setProperty("ITL7265TxBaState", "req-peer-sta-failed");
             }
         } else {
-            uint8_t reqBuf[ItlAWDL::kAddbaResponseLength];
-            const size_t rlen = ItlAWDL::buildAddbaRequest(
-                reqBuf, sizeof(reqBuf), obs.txBaPeerAddr, obs.awdlAddr, kAwdlBssid,
-                ++obs.txBaToken, kAggTid, 64, 0, ++obs.txBaMgmtSeq, false);
-            if (rlen == sizeof(reqBuf)) {
-                unsigned int maxChunks = 1;
+            auto sendRequest = [](OSObject *, void *arg0, void *addr, void *, void *) -> IOReturn {
+                auto *self = static_cast<ItlIwm *>(arg0);
+                auto &state = self->observer7265;
+                if (!state.txReady || state.txBaActive || state.txBaAnswerReady ||
+                    state.rxBaPeerGen != self->com.sc_generation ||
+                    memcmp(state.rxBaPeerAddr, addr, 6))
+                    return kIOReturnNotReady;
+                uint8_t request[ItlAWDL::kAddbaResponseLength];
+                unsigned chunks = 1;
                 mbuf_t m = nullptr;
-                if (mbuf_allocpacket(MBUF_DONTWAIT, rlen, &maxChunks, &m) == 0 && m) {
-                    memcpy(mbuf_data(m), reqBuf, rlen);
-                    mbuf_setlen(m, rlen);
-                    mbuf_pkthdr_setlen(m, rlen);
-                    if (that->montereyAwdlTxSubmit(m) == 0) {
-                        ++obs.txBaAttempts;
-                        __atomic_fetch_add(&obs.txBaReqsSent, 1U, __ATOMIC_RELAXED);
-                        if (ctl)
-                            ctl->setProperty("ITL7265TxBaState", "addba-sent");
-                    }
+                if (mbuf_allocpacket(MBUF_DONTWAIT, sizeof(request), &chunks, &m) || !m)
+                    return kIOReturnNoMemory;
+                memcpy(state.txBaPeerAddr, addr, 6);
+                state.txAmsdu.begin(self->com.sc_generation, state.txBaAttempts);
+                const size_t len = ItlAWDL::buildAddbaRequest(
+                    request, sizeof(request), state.txBaPeerAddr, state.awdlAddr, kAwdlBssid,
+                    state.txAmsdu.token, kAggTid, 64, 0, ++state.txBaMgmtSeq, state.txAmsdu.offered);
+                if (len != sizeof(request)) {
+                    mbuf_freem(m);
+                    state.txAmsdu.clear();
+                    return kIOReturnBadArgument;
                 }
-            }
+                memcpy(mbuf_data(m), request, len);
+                mbuf_setlen(m, len);
+                mbuf_pkthdr_setlen(m, len);
+                if (self->montereyAwdlTxSubmit(m)) {
+                    state.txAmsdu.clear();
+                    return kIOReturnError;
+                }
+                ++state.txBaAttempts;
+                __atomic_fetch_add(&state.txBaReqsSent, 1U, __ATOMIC_RELAXED);
+                return kIOReturnSuccess;
+            };
+            if (that->getMainCommandGate()->runAction(sendRequest, that, peer) == kIOReturnSuccess && ctl)
+                ctl->setProperty("ITL7265TxBaState", "addba-sent");
         }
     }
 
@@ -3533,6 +3573,19 @@ void ItlIwm::iwm_monterey_listen_task(void *arg)
                 ctl->setProperty("ITL7265TxBaEnabled", (uint32_t)(en ? 1 : 0), 32);
                 ctl->setProperty("ITL7265TxBaState", en ? "idle" : "disabled");
             }
+            splx(s);
+            return;
+        } else if (cmdCtl == 111 || cmdCtl == 112) {
+            // Disabling takes effect for the next MPDU. Re-enable only
+            // within an agreed session or after the next ADDBA exchange.
+            bool enable = cmdCtl == 111;
+            auto setEnabled = [](OSObject *, void *arg0, void *flag, void *, void *) -> IOReturn {
+                auto &state = static_cast<ItlIwm *>(arg0)->observer7265;
+                state.txAmsdu.enabled = *static_cast<bool *>(flag);
+                return kIOReturnSuccess;
+            };
+            if (that->getMainCommandGate()->runAction(setEnabled, that, &enable) == kIOReturnSuccess && ctl)
+                ctl->setProperty("ITL7265TxAmsduEnabled", (uint32_t)enable, 32);
             splx(s);
             return;
         } else if (cmdCtl == 109 || cmdCtl == 110) {

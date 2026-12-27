@@ -5,6 +5,7 @@
 #include "AWDLBlockAck.hpp"
 #include "MontereyLinkStats.hpp"
 #include "MontereyTxBudget.hpp"
+#include "MontereyTxAmsdu.hpp"
 namespace ItlMonterey {
 struct Observer {
     LinkStats linkStats{};
@@ -98,12 +99,15 @@ struct Observer {
     bool txBaAnswerReady = false;   // Set by rx.cpp when ADDBA Response arrives
     bool txBaPendingDel = false;    // Set by rx.cpp on DELBA (!peerWasSender) or stall fallback
     uint8_t txBaPeerAddr[6] = {};
-    uint8_t txBaAnswerPeer[6] = {};
-    uint8_t txBaToken = 1;
-    uint8_t txBaAnswerToken = 0;
-    uint16_t txBaAnswerStatus = 0xffff;
-    uint16_t txBaAnswerWin = 0;
-    bool txBaAnswerImmediate = false;
+    uint8_t txBaRequestPeer[6] = {};
+    ItlAWDL::AddbaAnswer txBaAnswer{};
+    TxAmsduSession txAmsdu{};
+    unsigned txBaWindow = kTxAggWindow;
+    unsigned txAmsduPairs = 0;
+    unsigned txAmsduFallback = 0;
+    unsigned lastPublishedTxAmsduPairs = 0;
+    unsigned lastPublishedTxAmsduFallback = 0;
+    unsigned lastPublishedTxAmsduAgreed = 0;
     uint16_t txAggSeq = 0;
     uint16_t txBaMgmtSeq = 1;
     unsigned txBulkPeerCount = 0;

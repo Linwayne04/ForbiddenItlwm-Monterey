@@ -317,6 +317,7 @@ public:
     unsigned awdlPaceDropped = 0;
     unsigned awdlPaceScheduleSamples = 0;
     void noteAwdlPeerTiming(const uint8_t *frame, size_t length, uint8_t channel);
+    mbuf_t prepareAwdlData(mbuf_t source, const uint8_t localAddr[6]);
     int transmitAwdlData(mbuf_t packet);
     void awdlPaceAction(IOTimerEventSource *timer);
     void armAwdlPaceTimer(uint64_t nowUS);

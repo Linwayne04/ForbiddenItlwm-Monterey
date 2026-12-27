@@ -531,6 +531,7 @@ public:
     void iwm_monterey_leave(struct iwm_softc *sc);
     void iwm_monterey_fault(struct iwm_softc *sc, const char *reason, bool readErrTable = false);
     int montereyAwdlTxSubmit(mbuf_t packet);
+    bool montereyAwdlTryPair(mbuf_t first, mbuf_t second);
     unsigned montereyAwdlTxFreeDataSlots();
     void montereyAwdlSetBackpressured(bool backpressured);
     void iwm_monterey_tx_complete(struct iwm_softc *sc, struct iwm_tx_resp *response, uint8_t index);

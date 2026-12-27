@@ -2082,6 +2082,14 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac,
     len = sizeof(struct iwm_tx_cmd) + sizeof(struct iwm_cmd_header) + hdrlen - TB0_SIZE;
     
     tb1_len = _ALIGN(len, 4);
+#ifdef ITL_MONTEREY_PASSIVE
+    // A preassembled A-MSDU starts immediately after the QoS header.
+    // Intel's legacy TX command counts the MAC header in 16-bit words.
+    if (awdlAmpdu && hasqos && (ieee80211_get_qos(wh) & IEEE80211_QOS_AMSDU)) {
+        tb1_len = len;
+        tx->offload_assist = htole16(IWM_TX_CMD_OFFLD_AMSDU | IWM_TX_CMD_OFFLD_MH_SIZE(hdrlen / 2));
+    }
+#endif
     /* Tell NIC about any 2-byte padding after MAC header */
     if (tb1_len != len) {
         flags |= IWM_TX_CMD_FLG_MH_PAD;
@@ -2667,7 +2675,7 @@ iwm_awdl_tx_complete(struct iwm_softc *sc, struct iwm_tx_resp *response, uint8_t
             ++(ok ? awdlTx.ok : awdlTx.failed);
         }
         --ring.queued;
-        iwm_reset_sched(sc, ring.qid, slot, observer7265.standaloneStaId);
+        iwm_reset_sched(sc, ring.qid, slot, IWM_MONITOR_STA_ID);
         iwm_txd_done(sc, &entry);
     }
     awdlTx.lastProgress = ring.queued ? iwmAwdlTxUptimeUS() : 0;
@@ -2702,7 +2710,7 @@ iwm_awdl_ba_notif(struct iwm_softc *sc, struct iwm_ba_notif *ba)
         else
             ++awdlTx.ok;
         --ring.queued;
-        iwm_reset_sched(sc, ring.qid, slot, observer7265.standaloneStaId);
+        iwm_reset_sched(sc, ring.qid, slot, IWM_MONITOR_STA_ID);
         iwm_txd_done(sc, &entry);
     }
     awdlTx.lastProgress = ring.queued ? iwmAwdlTxUptimeUS() : 0;
@@ -4899,6 +4907,12 @@ iwm_stop(struct _ifnet *ifp)
     
     sc->sc_flags |= IWM_FLAG_SHUTDOWN; /* Disallow new tasks. */
 #ifdef ITL_MONTEREY_PASSIVE
+    observer7265.txAmsdu.clear();
+    observer7265.txBaActive = false;
+    observer7265.txBaQueueEnabled = false;
+    observer7265.txBaAnswerReady = false;
+    observer7265.txBaWantRequest = false;
+    observer7265.txBaAttempts = 0;
     observer7265.standaloneActive = false;
     observer7265.standaloneStaOk = false;
     observer7265.standaloneBoundChan = 0;
@@ -4983,21 +4997,76 @@ iwm_stop(struct _ifnet *ifp)
 }
 
 #ifdef ITL_MONTEREY_PASSIVE
+// Borrow both plain frames. Only the new QoS MPDU is handed to iwm_tx,
+// so any failure before the doorbell leaves both originals available.
+bool ItlIwm::montereyAwdlTryPair(mbuf_t first, mbuf_t second)
+{
+    if (!getMainWorkLoop()->inGate()) {
+        auto pair = [](OSObject *, void *arg0, void *a, void *b, void *) -> IOReturn {
+            auto *self = static_cast<ItlIwm *>(arg0);
+            return self->montereyAwdlTryPair(static_cast<mbuf_t>(a), static_cast<mbuf_t>(b))
+                ? kIOReturnSuccess : kIOReturnNotReady;
+        };
+        return getMainCommandGate()->runAction(pair, this, first, second) == kIOReturnSuccess;
+    }
+
+    auto &obs = observer7265;
+    if (!obs.txAmsdu.canSend(com.sc_generation) || !obs.txBaActive || !obs.txBaQueueEnabled ||
+        !obs.rxBaPeerStaAdded || obs.standaloneMacMode != 4 ||
+        !obs.txBaEnabled || obs.txBaFaulted || !obs.txReady || !obs.standaloneActive ||
+        obs.rxBaPeerGen != com.sc_generation || memcmp(obs.rxBaPeerAddr, obs.txBaPeerAddr, 6) ||
+        !first || !second || mbuf_next(first) || mbuf_next(second))
+        return false;
+    const uint8_t *frames[] = {static_cast<const uint8_t *>(mbuf_data(first)),
+                               static_cast<const uint8_t *>(mbuf_data(second))};
+    const size_t lengths[] = {mbuf_len(first), mbuf_len(second)};
+    const size_t size = ItlMonterey::txPairSize(frames, lengths, obs.txBaPeerAddr, obs.awdlAddr);
+    if (!size)
+        return false;
+
+    unsigned chunks = 1;
+    mbuf_t aggregate = nullptr;
+    if (!mbuf_allocpacket(MBUF_DONTWAIT, size, &chunks, &aggregate) && aggregate) {
+        auto *out = static_cast<uint8_t *>(mbuf_data(aggregate));
+        if (!mbuf_next(aggregate) && mbuf_maxlen(aggregate) >= size &&
+            ItlAWDL::buildAmsdu(frames, lengths, 2, ItlMonterey::Observer::kTxAggTid,
+                                0, out, size) == size) {
+            mbuf_setlen(aggregate, size);
+            mbuf_pkthdr_setlen(aggregate, size);
+            // Submit assigns the queue's sequence number and owns aggregate even on error.
+            if (montereyAwdlTxSubmit(aggregate) == 0) {
+                __atomic_fetch_add(&obs.txAmsduPairs, 1U, __ATOMIC_RELAXED);
+                return true;
+            }
+        } else {
+            mbuf_freem(aggregate);
+        }
+    }
+    __atomic_fetch_add(&obs.txAmsduFallback, 1U, __ATOMIC_RELAXED);
+    return false;
+}
+
 int ItlIwm::montereyAwdlTxSubmit(mbuf_t packet)
 {
     if (!packet)
         return EINVAL;
     if (!getMainWorkLoop()->inGate()) {
         int err = EIO;
-        getMainCommandGate()->runAction([](OSObject *, void *arg0, void *arg1, void *arg2, void *) -> IOReturn {
+        const auto submit = [](OSObject *, void *arg0, void *arg1, void *arg2, void *) -> IOReturn {
             auto *that = static_cast<ItlIwm *>(arg0);
             *static_cast<int *>(arg2) = that->montereyAwdlTxSubmit(static_cast<mbuf_t>(arg1));
             return kIOReturnSuccess;
-        }, this, packet, &err);
+        };
+        if (getMainCommandGate()->runAction(submit, this, packet, &err) != kIOReturnSuccess)
+            mbuf_freem(packet);
         return err;
     }
     struct iwm_softc *sc = &com;
     auto *bss = sc->sc_ic.ic_bss;
+    if (observer7265.txQid < 0 || unsigned(observer7265.txQid) >= nitems(sc->txq)) {
+        mbuf_freem(packet);
+        return ENXIO;
+    }
     auto &ring = sc->txq[observer7265.txQid];
     const bool standalone = observer7265.standaloneActive && observer7265.standaloneStaOk;
     struct ieee80211_channel *txChan = standalone
@@ -5005,12 +5074,15 @@ int ItlIwm::montereyAwdlTxSubmit(mbuf_t packet)
         : ((bss && bss->ni_chan && bss->ni_chan != IEEE80211_CHAN_ANYC) ? bss->ni_chan : nullptr);
     auto *frameBytes = static_cast<uint8_t *>(mbuf_data(packet));
     const bool isData = (mbuf_len(packet) >= 24) && ((frameBytes[0] & 0x0c) == 0x08);
+    const bool isAmsdu = isData && mbuf_len(packet) >= ItlAWDL::kAmsduQosHeader &&
+        frameBytes[0] == 0x88 && (frameBytes[24] & IEEE80211_QOS_AMSDU);
+    const size_t maxLength = isAmsdu ? ItlMonterey::kTxAmsduBytes : MCLBYTES;
     const int queueLimit = isData ? 80 : 128;
     if (!observer7265.txReady || observer7265.txGen != sc->sc_generation ||
         (sc->sc_flags & IWM_FLAG_SHUTDOWN) ||
         (!standalone && sc->sc_ic.ic_state != IEEE80211_S_RUN) ||
         !bss || !txChan ||
-        ring.queued >= queueLimit || mbuf_next(packet) || mbuf_len(packet) > MCLBYTES ||
+        ring.queued >= queueLimit || mbuf_next(packet) || mbuf_len(packet) > maxLength ||
         mbuf_pkthdr_len(packet) != mbuf_len(packet)) {
         if (ring.queued >= queueLimit)
             __atomic_fetch_add(&observer7265.txEnobufs, 1U, __ATOMIC_RELAXED);
@@ -5018,7 +5090,13 @@ int ItlIwm::montereyAwdlTxSubmit(mbuf_t packet)
         return ENOBUFS;
     }
     const bool isUnicast = isData && !(frameBytes[4] & 0x01);
-    const bool isBulkUnicast = isUnicast && mbuf_len(packet) > 400;
+    const bool isBulkUnicast = isUnicast && mbuf_len(packet) > ItlMonterey::kTxBulkThreshold;
+    if (isAmsdu && (!observer7265.txAmsdu.canSend(sc->sc_generation) ||
+                    frameBytes[24] != (IEEE80211_QOS_AMSDU | ItlMonterey::Observer::kTxAggTid) ||
+                    !ItlAWDL::amsduWellFormed(frameBytes, mbuf_len(packet), 2))) {
+        mbuf_freem(packet);
+        return EINVAL;
+    }
     bool useTxAgg = false;
     uint16_t txAggSeqToUse = 0;
 
@@ -5037,27 +5115,30 @@ int ItlIwm::montereyAwdlTxSubmit(mbuf_t packet)
             const unsigned tickNow = __atomic_load_n(&observer7265.watchdogTicks, __ATOMIC_RELAXED);
             if (tickNow - observer7265.txBaLastTryTick >= 3U) {
                 observer7265.txBaLastTryTick = tickNow;
-                memcpy(observer7265.txBaPeerAddr, frameBytes + 4, 6);
+                memcpy(observer7265.txBaRequestPeer, frameBytes + 4, 6);
                 __atomic_store_n(&observer7265.txBaWantRequest, true, __ATOMIC_RELEASE);
                 iwm_add_task(sc, sc->sc_nswq, &txBaTask7265);
             }
         }
 
-        if (peerMatchesActive && frameBytes[0] == 0x08 &&
-            mbuf_trailingspace(packet) >= 2 && mbuf_len(packet) + 2 <= MCLBYTES) {
+        const bool canAddQos = frameBytes[0] == 0x08 &&
+            mbuf_trailingspace(packet) >= 2 && mbuf_len(packet) + 2 <= MCLBYTES;
+        if (peerMatchesActive && (isAmsdu || canAddQos)) {
             auto &aggRing = sc->txq[ItlMonterey::Observer::kTxAggQid];
-            if (aggRing.queued >= ItlMonterey::Observer::kTxAggWindow) {
+            if (unsigned(aggRing.queued) >= observer7265.txBaWindow) {
                 __atomic_fetch_add(&observer7265.txEnobufs, 1U, __ATOMIC_RELAXED);
                 mbuf_freem(packet);
                 return ENOBUFS;
             }
-            const size_t qlen = mbuf_len(packet);
-            memmove(frameBytes + 26, frameBytes + 24, qlen - 24);
-            frameBytes[0] = 0x88;
-            frameBytes[24] = ItlMonterey::Observer::kTxAggTid;
-            frameBytes[25] = 0x00;
-            mbuf_setlen(packet, qlen + 2);
-            mbuf_pkthdr_setlen(packet, qlen + 2);
+            if (!isAmsdu) {
+                const size_t qlen = mbuf_len(packet);
+                memmove(frameBytes + 26, frameBytes + 24, qlen - 24);
+                frameBytes[0] = 0x88;
+                frameBytes[24] = ItlMonterey::Observer::kTxAggTid;
+                frameBytes[25] = 0x00;
+                mbuf_setlen(packet, qlen + 2);
+                mbuf_pkthdr_setlen(packet, qlen + 2);
+            }
             // Enforce SCD invariant: (seq & 0xff) == aggRing.cur.
             txAggSeqToUse = observer7265.txAggSeq;
             if ((txAggSeqToUse & 0xff) != (uint16_t)aggRing.cur)
@@ -5069,6 +5150,11 @@ int ItlIwm::montereyAwdlTxSubmit(mbuf_t packet)
         }
     }
 
+    if (isAmsdu && !useTxAgg) {
+        // A session that ended during preparation cannot use the ordinary queue.
+        mbuf_freem(packet);
+        return EAGAIN;
+    }
     if (isData && !useTxAgg) {
         const uint16_t seq = (uint16_t)((observer7265.dataSeq++ & 0x0fff) << IEEE80211_SEQ_SEQ_SHIFT);
         frameBytes[22] = (uint8_t)(seq & 0xff);
@@ -5191,8 +5277,8 @@ unsigned ItlIwm::montereyAwdlTxFreeDataSlots()
     unsigned freeSlots = queued < 80 ? (unsigned)(80 - queued) : 0U;
     if (observer7265.txBaActive && observer7265.txBaQueueEnabled) {
         const int aggQueued = __atomic_load_n(&sc->txq[ItlMonterey::Observer::kTxAggQid].queued, __ATOMIC_ACQUIRE);
-        const unsigned aggFree = aggQueued < ItlMonterey::Observer::kTxAggWindow
-            ? (unsigned)(ItlMonterey::Observer::kTxAggWindow - aggQueued) : 0U;
+        const unsigned window = observer7265.txBaWindow;
+        const unsigned aggFree = unsigned(aggQueued) < window ? window - unsigned(aggQueued) : 0U;
         if (aggFree < freeSlots)
             freeSlots = aggFree;
     }
@@ -5432,6 +5518,12 @@ iwm_watchdog(struct _ifnet *ifp)
         pub("ITL7265RxAmpduFrames", __atomic_load_n(&observer.rxAmpduFrames, __ATOMIC_RELAXED), observer.lastPublishedRxAmpduFrames);
         pub("ITL7265RxDupDropped", __atomic_load_n(&observer.rxDupDropped, __ATOMIC_RELAXED), observer.lastPublishedRxDupDropped);
         pub("ITL7265TxBaReqsSent", __atomic_load_n(&observer.txBaReqsSent, __ATOMIC_RELAXED), observer.lastPublishedTxBaReqsSent);
+        pub("ITL7265TxAmsduAgreed", observer.txBaActive && observer.txAmsdu.agreed,
+            observer.lastPublishedTxAmsduAgreed);
+        pub("ITL7265TxAmsduPairs", __atomic_load_n(&observer.txAmsduPairs, __ATOMIC_RELAXED),
+            observer.lastPublishedTxAmsduPairs);
+        pub("ITL7265TxAmsduFallback", __atomic_load_n(&observer.txAmsduFallback, __ATOMIC_RELAXED),
+            observer.lastPublishedTxAmsduFallback);
         pub("ITL7265TxBaAnswersRx", __atomic_load_n(&observer.txBaAnswersRx, __ATOMIC_RELAXED), observer.lastPublishedTxBaAnswersRx);
         pub("ITL7265TxAggSub", __atomic_load_n(&observer.txAggSub, __ATOMIC_RELAXED), observer.lastPublishedTxAggSub);
         pub("ITL7265TxAggRuns", __atomic_load_n(&observer.txAggRuns, __ATOMIC_RELAXED), observer.lastPublishedTxAggRuns);

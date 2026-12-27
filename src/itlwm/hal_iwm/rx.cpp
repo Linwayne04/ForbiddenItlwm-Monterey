@@ -645,12 +645,9 @@ iwm_rx_mpdu(struct iwm_softc *sc, mbuf_t m, void *pktdata,
             }
             if (ItlAWDL::parseAddbaAnswer(framePtr, rxLen, observer7265.awdlAddr, &baAns)) {
                 __atomic_fetch_add(&observer7265.txBaAnswersRx, 1U, __ATOMIC_RELAXED);
-                if (baAns.tid == ItlMonterey::Observer::kTxAggTid) {
-                    memcpy(observer7265.txBaAnswerPeer, framePtr + 10, 6);
-                    observer7265.txBaAnswerToken = baAns.token;
-                    observer7265.txBaAnswerStatus = baAns.status;
-                    observer7265.txBaAnswerWin = baAns.window;
-                    observer7265.txBaAnswerImmediate = baAns.immediate;
+                if (observer7265.txAmsdu.takeAnswer(baAns, sc->sc_generation,
+                                                    framePtr + 10, observer7265.txBaPeerAddr)) {
+                    observer7265.txBaAnswer = baAns;
                     __atomic_store_n(&observer7265.txBaAnswerReady, true, __ATOMIC_RELEASE);
                     iwm_add_task(sc, sc->sc_nswq, &txBaTask7265);
                 }
@@ -669,6 +666,7 @@ iwm_rx_mpdu(struct iwm_softc *sc, mbuf_t m, void *pktdata,
                 } else if (!peerWasSender && delTid == ItlMonterey::Observer::kTxAggTid &&
                            observer7265.txBaQueueEnabled &&
                            memcmp(framePtr + 10, observer7265.txBaPeerAddr, 6) == 0) {
+                    observer7265.txAmsdu.clear();
                     __atomic_store_n(&observer7265.txBaPendingDel, true, __ATOMIC_RELEASE);
                     iwm_add_task(sc, sc->sc_nswq, &txBaTask7265);
                 }
