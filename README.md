@@ -4,11 +4,15 @@
 
 > **使用限制**　這張網卡目前需要在一般 Wi-Fi 連線和 AirDrop 之間切換。使用 AirDrop 時請保持 Wi-Fi 開啟，並中斷與基地台的連線。需要同時上網時，可使用有線網路或 USB 網路共享。
 
-## 0.9.26 實驗版
+## 0.9.27 實驗版
 
-第三階段加入 Mac 傳送端的 **A-MSDU 雙封包聚合**。驅動在建立 Block Ack 工作階段時詢問對端是否接受 A-MSDU。對端同意後，驅動可以把同一佇列中相鄰、送往同一裝置的兩個大型 AWDL 資料封包放入一個 QoS MPDU，再透過原有 A-MPDU 佇列送出。小封包、多播、單獨的尾包和未同意聚合的對端沿用單包路徑。
+> **使用 7265D 時請避開 0.9.26。** 實機在提交 9 組雙封包後發生韌體錯誤 `0xEDC`，驅動只剩接收能力。若仍在這一版開機，請先執行 `sudo sysctl -w debug.itl7265_ctl=112` 停用傳送端 A-MSDU，再更新 EFI。已發生錯誤時，停用功能本身不會恢復收發。
 
-目前已完成主機測試及 Monterey ABI 檢查。**0.9.26 的實機傳輸速率待測**。下方數據可用於和上一版比較。
+0.9.27 依照 [Intel 在 Linux 的修正](https://github.com/torvalds/linux/commit/cfb21b11b891b08b79be07be57c40a85bb926668)，封鎖 7265D 傳送端的 A-MSDU。第三階段的雙封包組裝程式保留在原始碼和主機測試中。接收端仍能解開 A-MSDU，大檔傳送仍支援 A-MPDU。
+
+先前使用累積封包數啟用 Block Ack，可能在傳送邀請預覽時就開始協商，閒置後也會沿用上一筆傳輸的佇列。現在同一裝置在 750 毫秒內累積至少 768 KiB 的大型單播訊框才開始協商。判斷期間每個封包都會直接送出。間隔達 250 毫秒後重新計算，驅動會在佇列清空並持續閒置後關閉協商。這些門檻是依本機紀錄選定的實驗值。
+
+主機測試及 Monterey ABI 比對已通過。0.9.27 的實機起傳時間和吞吐量仍待驗證。
 
 ## 測試環境
 
@@ -17,7 +21,7 @@
 | 主機 | ThinkPad T450，Intel Core i7-5600U |
 | Wi-Fi | Intel AC 7265D，PCI `8086:095b`，rev `0x59`，韌體 `iwm-7265D-29` |
 | 藍牙 | Intel Bluetooth 4.2，USB `8087:0a2a` |
-| Wi-Fi 驅動 | `Monterey7265Probe.kext` 0.9.26（ProbeVersion 36），基準版 0.9.25（35） |
+| Wi-Fi 驅動 | `Monterey7265Probe.kext` 0.9.27（ProbeVersion 37），基準版 0.9.25（35） |
 | Lilu 外掛 | `BT7265AirDropAdv.kext` 1.0.6 |
 | AirDrop 對端 | iPhone 17（iOS 26）、iPad（iPad7,3） |
 
@@ -80,18 +84,23 @@ sh build-monterey.sh
 3. 確認 `StandaloneState` 為 `standalone-active`。大檔測試時記下實際頻道、頻寬及 `SwErrCount`，檢查傳輸後錯誤計數是否增加。
 4. 從兩端各傳一份檔案，核對接收端能開啟檔案，並確認雙方都顯示完成。測試結束後，從 Wi-Fi 選單重新連回基地台。
 
-### 確認傳送端聚合
+### 判讀傳送延遲
 
-從 Mac 向同一台裝置傳送大檔，傳送前後各執行一次 `python3 src/tools/monterey_runtime.py`。此工具會比對載入中驅動與本機建置產物的 UUID。以下欄位可用來判讀結果。
+從 Mac 向同一台裝置傳送檔案，傳送前後各執行一次 `python3 src/tools/monterey_runtime.py`。工具會比對載入中驅動與本機建置產物的 UUID。比較下列計數的增量。
 
 | IORegistry 欄位 | 含義 |
 | --- | --- |
-| `ITL7265TxAmsduEnabled` | 本機允許傳送聚合，預設為 1 |
-| `ITL7265TxAmsduAgreed` | 目前的 Block Ack 工作階段已協商 A-MSDU |
-| `ITL7265TxAmsduPairs` | 已提交至傳送佇列的雙封包數，需比較前後增量 |
-| `ITL7265TxAmsduFallback` | 嘗試組裝或提交失敗後，退回單包路徑的次數 |
+| `ITL7265TxAmsduSupported`、`ITL7265TxAmsduEnabled`、`ITL7265TxAmsduPairs` | 7265D 上都應為 0，舊版控制碼 111 無法開啟雙封包 |
+| `ITL7265TxBaWarmupFrames` | 達到大檔門檻前，走一般佇列的大型單播訊框數 |
+| `ITL7265TxBaReqsSent`、`ITL7265TxBaAnswersRx` | 傳送端 Block Ack 請求和回覆次數 |
+| `ITL7265TxAggSub`、`ITL7265TxBaIdleCloses` | 送交 A-MPDU 佇列的訊框數及閒置關閉次數 |
+| `ITL7265SwErrCount`、`ITL7265TxAggStalls` | 韌體錯誤和傳送佇列停滯次數，測試期間應維持不變 |
 
-要比較相同條件下的速度，可在兩次傳輸之間執行 `sudo sysctl -w debug.itl7265_ctl=112` 暫停傳送聚合，使用 `sudo sysctl -w debug.itl7265_ctl=111` 恢復。等待 `ITL7265TxAmsduEnabled` 更新再開始測試。未協商成功時需等下一次 Block Ack 協商。判定傳檔成功時，請核對接收端檔案大小與內容。
+執行 `python3 src/tools/monterey_latency.py --minutes 15` 可讀取最近 15 分鐘的 `sharingd` 傳送事件。摘要只列本機時間、狀態和秒數。工具會略過裝置名稱、位址、檔名及原始日誌。
+
+- `start_s` 從開始連線算到傳送端回報開始，包含等待對端接受的時間。
+- `max_progress_gap_s` 是進度更新的最長間隔。系統可能合併進度事件，這個數值無法單獨證明網路中斷。
+- `tail_s` 從最後一次進度更新算到結束，`total_s` 從開始連線算到結束。紀錄缺漏時顯示 `-` 或 `incomplete`。
 
 回報問題時請附上 macOS build、網卡型號與修訂版、兩支 kext 版本、傳輸方向、對端系統與上述遙測。請註明問題發生在裝置探索、接受邀請、傳輸中或完成時。
 

@@ -23,7 +23,10 @@ print(f"Expected {version} {uuid}")
 print("Loaded", match.strip() if match else "absent")
 print("AWDL", next((line for line in run("ifconfig").splitlines() if line.startswith("awdl0:")), "absent"))
 keys = ("ProbeVersion", "StandaloneState", "ActualPhyChan", "ActualPhyBw",
-        "TxBaState", "TxAmsduEnabled", "TxAmsduAgreed", "TxAmsduPairs", "TxAmsduFallback",
+        "TxState", "TxBaState", "TxBaEnabled", "TxBaReqsSent", "TxBaAnswersRx",
+        "TxBaWarmupFrames", "TxBaIdleCloses", "RxDelba", "TxBaLastDelbaReason",
+        "TxAggRingQueued", "TxRingQueued", "TxAggSingleFail", "TxAggBarsSent",
+        "TxAmsduSupported", "TxAmsduEnabled", "TxAmsduAgreed", "TxAmsduPairs", "TxAmsduFallback",
         "TxAggSub", "TxAggMax", "TxAggBaAcked", "TxAggBaTxed", "TxAggStalls",
         "RxAmsduSub", "RxDupDropped", "LastResetReason", "PeerTlvOk", "PeerTlvLen", "PsfSent", "RxAwdlFwd",
         "RxDataFwd", "TxDataSub", "TxDataOk", "TxDataFail", "SwErrCount", "PeerCachePosted", "PeerCachePostFailed", "UnicastRateMbps", "TxDataRetryLimit", "StandaloneChan", "AwStartSent", "PeerTimingSamples", "PaceQueued", "PaceSubmitted", "PaceDropped", "BroadcastMICaptured", "BroadcastMISent", "UnicastMICaptured", "UnicastMISent", "NativeMIRejected", "AntennaOverride", "PeerLinkStats", "UnicastCompletions", "UnicastAckMisses", "UnicastBtKills", "UnicastAirUS", "ShortUnicastBudget")

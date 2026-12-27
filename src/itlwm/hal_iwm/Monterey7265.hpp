@@ -97,7 +97,8 @@ struct Observer {
     bool txBaQueueEnabled = false;  // SCD qid=10 enabled in firmware
     bool txBaWantRequest = false;   // Set by TX path to ask txBaTask7265 to send ADDBA Request
     bool txBaAnswerReady = false;   // Set by rx.cpp when ADDBA Response arrives
-    bool txBaPendingDel = false;    // Set by rx.cpp on DELBA (!peerWasSender) or stall fallback
+    enum : uint8_t { kBaKeep = 0, kBaClose = 1, kBaIdle = 2 };
+    uint8_t txBaPendingDel = kBaKeep;
     uint8_t txBaPeerAddr[6] = {};
     uint8_t txBaRequestPeer[6] = {};
     ItlAWDL::AddbaAnswer txBaAnswer{};
@@ -110,7 +111,11 @@ struct Observer {
     unsigned lastPublishedTxAmsduAgreed = 0;
     uint16_t txAggSeq = 0;
     uint16_t txBaMgmtSeq = 1;
-    unsigned txBulkPeerCount = 0;
+    TxBulkBurst txBurst{};
+    unsigned txBaWarmupFrames = 0;
+    unsigned lastPublishedTxBaWarmupFrames = 0;
+    unsigned txBaIdleCloses = 0;
+    unsigned lastPublishedTxBaIdleCloses = 0;
     uint8_t txBulkPeerAddr[6] = {};
     unsigned txBaAttempts = 0;
     unsigned txBaLastTryTick = 0;

@@ -4912,6 +4912,8 @@ iwm_stop(struct _ifnet *ifp)
     observer7265.txBaQueueEnabled = false;
     observer7265.txBaAnswerReady = false;
     observer7265.txBaWantRequest = false;
+    observer7265.txBaPendingDel = ItlMonterey::Observer::kBaKeep;
+    observer7265.txBurst.reset();
     observer7265.txBaAttempts = 0;
     observer7265.standaloneActive = false;
     observer7265.standaloneStaOk = false;
@@ -5101,17 +5103,21 @@ int ItlIwm::montereyAwdlTxSubmit(mbuf_t packet)
     uint16_t txAggSeqToUse = 0;
 
     if (isBulkUnicast && standalone && observer7265.txBaEnabled && !observer7265.txBaFaulted) {
+        auto &burst = observer7265.txBurst;
+        const uint64_t nowUS = iwmAwdlTxUptimeUS();
         if (memcmp(observer7265.txBulkPeerAddr, frameBytes + 4, 6) != 0) {
             memcpy(observer7265.txBulkPeerAddr, frameBytes + 4, 6);
-            observer7265.txBulkPeerCount = 1;
+            burst.reset();
             observer7265.txBaAttempts = 0;
-        } else {
-            ++observer7265.txBulkPeerCount;
         }
+        const bool sustained = burst.note(nowUS, unsigned(mbuf_len(packet)));
+        if (!sustained)
+            __atomic_fetch_add(&observer7265.txBaWarmupFrames, 1U, __ATOMIC_RELAXED);
 
         const bool peerMatchesActive = observer7265.txBaActive && observer7265.txBaQueueEnabled &&
             memcmp(observer7265.txBaPeerAddr, frameBytes + 4, 6) == 0;
-        if (!peerMatchesActive && observer7265.txBulkPeerCount >= 16 && observer7265.txBaAttempts < 6) {
+        if (!peerMatchesActive && sustained && observer7265.txBaAttempts < 6 &&
+            !__atomic_load_n(&observer7265.txBaPendingDel, __ATOMIC_ACQUIRE)) {
             const unsigned tickNow = __atomic_load_n(&observer7265.watchdogTicks, __ATOMIC_RELAXED);
             if (tickNow - observer7265.txBaLastTryTick >= 3U) {
                 observer7265.txBaLastTryTick = tickNow;
@@ -5123,7 +5129,7 @@ int ItlIwm::montereyAwdlTxSubmit(mbuf_t packet)
 
         const bool canAddQos = frameBytes[0] == 0x08 &&
             mbuf_trailingspace(packet) >= 2 && mbuf_len(packet) + 2 <= MCLBYTES;
-        if (peerMatchesActive && (isAmsdu || canAddQos)) {
+        if (sustained && peerMatchesActive && (isAmsdu || canAddQos)) {
             auto &aggRing = sc->txq[ItlMonterey::Observer::kTxAggQid];
             if (unsigned(aggRing.queued) >= observer7265.txBaWindow) {
                 __atomic_fetch_add(&observer7265.txEnobufs, 1U, __ATOMIC_RELAXED);
@@ -5266,8 +5272,10 @@ int ItlIwm::montereyAwdlTxSubmit(mbuf_t packet)
     return 0;
 }
 
-unsigned ItlIwm::montereyAwdlTxFreeDataSlots()
+unsigned ItlIwm::montereyAwdlTxFreeDataSlots(bool *allowPair)
 {
+    if (allowPair)
+        *allowPair = observer7265.txAmsdu.isEnabled();
     struct iwm_softc *sc = &com;
     const int qid = observer7265.txQid;
     if (!observer7265.txReady || observer7265.txGen != sc->sc_generation ||
@@ -5518,6 +5526,10 @@ iwm_watchdog(struct _ifnet *ifp)
         pub("ITL7265RxAmpduFrames", __atomic_load_n(&observer.rxAmpduFrames, __ATOMIC_RELAXED), observer.lastPublishedRxAmpduFrames);
         pub("ITL7265RxDupDropped", __atomic_load_n(&observer.rxDupDropped, __ATOMIC_RELAXED), observer.lastPublishedRxDupDropped);
         pub("ITL7265TxBaReqsSent", __atomic_load_n(&observer.txBaReqsSent, __ATOMIC_RELAXED), observer.lastPublishedTxBaReqsSent);
+        pub("ITL7265TxBaWarmupFrames", __atomic_load_n(&observer.txBaWarmupFrames, __ATOMIC_RELAXED),
+            observer.lastPublishedTxBaWarmupFrames);
+        pub("ITL7265TxBaIdleCloses", __atomic_load_n(&observer.txBaIdleCloses, __ATOMIC_RELAXED),
+            observer.lastPublishedTxBaIdleCloses);
         pub("ITL7265TxAmsduAgreed", observer.txBaActive && observer.txAmsdu.agreed,
             observer.lastPublishedTxAmsduAgreed);
         pub("ITL7265TxAmsduPairs", __atomic_load_n(&observer.txAmsduPairs, __ATOMIC_RELAXED),
@@ -5579,11 +5591,21 @@ iwm_watchdog(struct _ifnet *ifp)
                 observer.txBaActive = false;
                 observer.txBaFaulted = true;
                 observer.txAggStallSinceTick = 0;
-                __atomic_store_n(&observer.txBaPendingDel, true, __ATOMIC_RELEASE);
+                __atomic_store_n(&observer.txBaPendingDel, ItlMonterey::Observer::kBaClose, __ATOMIC_RELEASE);
                 that->iwm_add_task(sc, sc->sc_nswq, &that->txBaTask7265);
             }
         } else {
             observer.txAggStallSinceTick = 0;
+            // Stop admission before asking the task queue to close an idle,
+            // empty TX agreement. Never flush a live upload on an idle timer.
+            if (observer.txBaActive && observer.txBaQueueEnabled && !qAggNow &&
+                tickNow - __atomic_load_n(&observer.txAggLastProgressTicks, __ATOMIC_RELAXED) >= 2 &&
+                !observer.txBurst.ready(iwmAwdlTxUptimeUS())) {
+                observer.txBaActive = false;
+                observer.txAmsdu.clear();
+                __atomic_store_n(&observer.txBaPendingDel, ItlMonterey::Observer::kBaIdle, __ATOMIC_RELEASE);
+                that->iwm_add_task(sc, sc->sc_nswq, &that->txBaTask7265);
+            }
         }
         // Auto-upgrade from early-boot 2.4 GHz ch 6 fallback to 5 GHz ch 149 (80 MHz) once regulatory channels are active.
         if (observer.standaloneActive && !observer.standaloneLatched &&

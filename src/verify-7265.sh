@@ -19,6 +19,7 @@ for t in monterey_7265 monterey_election_repro monterey_link_stats monterey_nati
     fi
 done
 python3 tests/monterey_amsdu.py
+python3 tests/monterey_latency.py
 python3 tests/awdl_iwm_lifecycle.py
 python3 tests/awdl_iwm_tx_lifecycle.py
 python3 tests/attach7265.py

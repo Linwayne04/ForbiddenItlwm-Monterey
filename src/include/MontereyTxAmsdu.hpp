@@ -9,6 +9,10 @@ namespace ItlMonterey {
 
 // The 7265D uses host rate control, not the iwx TLC notification API.
 // Limit TID 0 to two subframes and the smaller HT A-MSDU body limit.
+// iwm-7265D-29 asserted 0xEDC with a two-MSDU TX command. Linux
+// cfb21b11b891 disables TX A-MSDU on pre-9000 devices for the same fault.
+// Keep the builder available for host tests. A-MPDU and RX are independent.
+constexpr bool kTxAmsduSupported = false;
 constexpr size_t kTxAmsduBody = 3839;
 constexpr size_t kTxAmsduBytes = ItlAWDL::kAmsduQosHeader + kTxAmsduBody;
 constexpr size_t kTxBulkThreshold = 400;
@@ -19,7 +23,16 @@ static_assert(kTxAmsduBytes + 8 < 4096, "SCD length includes CRC and delimiter")
 // Bound the agreement to one outstanding request. A peer declining bit 0
 // can still establish ordinary Block Ack. A retry omits the optional bit.
 struct TxAmsduSession {
-    bool enabled = true;
+    bool enabled = false;
+
+    void setEnabled(bool request) {
+        __atomic_store_n(&enabled, request && kTxAmsduSupported, __ATOMIC_RELEASE);
+    }
+
+    bool isEnabled() const {
+        return __atomic_load_n(&enabled, __ATOMIC_ACQUIRE);
+    }
+
     bool offered = false;
     bool agreed = false;
     bool waiting = false;
@@ -36,7 +49,7 @@ struct TxAmsduSession {
         if (++token == 0)
             ++token;
         generation = gen;
-        offered = enabled && attempts == 0;
+        offered = isEnabled() && attempts == 0;
         waiting = true;
     }
 
@@ -51,7 +64,7 @@ struct TxAmsduSession {
     }
 
     bool canSend(int gen) const {
-        return enabled && agreed && generation == gen;
+        return isEnabled() && agreed && generation == gen;
     }
 };
 

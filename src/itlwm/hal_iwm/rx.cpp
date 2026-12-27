@@ -660,14 +660,20 @@ iwm_rx_mpdu(struct iwm_softc *sc, mbuf_t m, void *pktdata,
                     const uint32_t reason = uint32_t(framePtr[28] | (uint16_t(framePtr[29]) << 8));
                     __atomic_store_n(&observer7265.txBaLastDelbaReason, reason, __ATOMIC_RELAXED);
                 }
-                if (peerWasSender && delTid < 8) {
+                if (peerWasSender && delTid < 8 && observer7265.rxBaPeerStaAdded &&
+                    observer7265.rxBaPeerGen == sc->sc_generation &&
+                    !memcmp(framePtr + 10, observer7265.rxBaPeerAddr, 6)) {
                     __atomic_fetch_or(&observer7265.rxBaPendingDelTids, uint8_t(1U << delTid), __ATOMIC_ACQ_REL);
                     iwm_add_task(sc, sc->sc_nswq, &rxBaTask7265);
                 } else if (!peerWasSender && delTid == ItlMonterey::Observer::kTxAggTid &&
                            observer7265.txBaQueueEnabled &&
                            memcmp(framePtr + 10, observer7265.txBaPeerAddr, 6) == 0) {
+                    // A few retransmissions after DELBA are not a new bulk stream.
+                    observer7265.txBaActive = false;
                     observer7265.txAmsdu.clear();
-                    __atomic_store_n(&observer7265.txBaPendingDel, true, __ATOMIC_RELEASE);
+                    observer7265.txBurst.reset();
+                    __atomic_store_n(&observer7265.txBaWantRequest, false, __ATOMIC_RELEASE);
+                    __atomic_store_n(&observer7265.txBaPendingDel, ItlMonterey::Observer::kBaClose, __ATOMIC_RELEASE);
                     iwm_add_task(sc, sc->sc_nswq, &txBaTask7265);
                 }
                 mbuf_freem(m);

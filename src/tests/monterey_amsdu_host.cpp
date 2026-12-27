@@ -11,7 +11,9 @@ using Bytes = std::vector<uint8_t>;
 static const uint8_t local[6] = {2, 1, 2, 3, 4, 5}, peer[6] = {2, 6, 7, 8, 9, 10};
 static const uint8_t other[6] = {2, 6, 7, 8, 9, 11}, group[6] = {0x33, 0x33, 0, 0, 0, 0xfb};
 static bool failLarge, failSubmit, pacing;
-static unsigned live;
+static unsigned live, pairCalls;
+static uint64_t nowUS = 1000000;
+static uint64_t iwmAwdlTxUptimeUS() { return nowUS; }
 static std::vector<Bytes> sent;
 
 struct Packet {
@@ -129,7 +131,7 @@ struct ItlIwm {
     }
     bool montereyAwdlTryPair(mbuf_t, mbuf_t);
     int montereyAwdlTxSubmit(mbuf_t);
-    unsigned montereyAwdlTxFreeDataSlots();
+    unsigned montereyAwdlTxFreeDataSlots(bool *allowPair = nullptr);
     int iwm_tx(iwm_softc *, mbuf_t m, Node *, int, int, int, int, bool agg, bool, uint32_t, int qid = 5,
                int sta = 0, bool = false) {
         assert(gated);
@@ -150,8 +152,13 @@ struct ItlIwm {
     }
 };
 bool itlMontereyPeerPacingEnabled() { return pacing; }
-unsigned itlMontereyAwdlTxFreeDataSlots(ItlIwm *d) { return d->montereyAwdlTxFreeDataSlots(); }
-bool itlMontereyTryAwdlPair(ItlIwm *d, mbuf_t a, mbuf_t b) { return d->montereyAwdlTryPair(a, b); }
+unsigned itlMontereyAwdlTxFreeDataSlots(ItlIwm *d, bool *allowPair = nullptr) {
+    return d->montereyAwdlTxFreeDataSlots(allowPair);
+}
+bool itlMontereyTryAwdlPair(ItlIwm *d, mbuf_t a, mbuf_t b) {
+    ++pairCalls;
+    return d->montereyAwdlTryPair(a, b);
+}
 void itlMontereyAwdlSetBackpressured(ItlIwm *, bool) {}
 struct TxPacketRequest {
     unsigned t, mU, mM, pkt_cnt, unk2, unk3, unk4;
@@ -231,6 +238,13 @@ int main() {
     memcpy(obs.awdlAddr, local, 6);
     obs.rxBaPeerStaAdded = obs.txBaActive = obs.txBaQueueEnabled = true;
     auto &session = obs.txAmsdu;
+    assert(!session.isEnabled());
+    session.setEnabled(true); // old control 111 must not bypass the 7265D restriction
+    session.begin(obs.txGen, 0);
+    assert(!session.isEnabled() && !session.offered);
+    ItlAWDL::AddbaAnswer unsolicited{session.token, 0, 0, 64, true, true};
+    assert(session.takeAnswer(unsolicited, obs.txGen, peer, peer) && !session.canSend(obs.txGen));
+    session.enabled = true; // exercise the builder exclusively on the mock radio
     session.begin(obs.txGen, 0);
     assert(session.offered && !session.canSend(obs.txGen));
     ItlAWDL::AddbaAnswer answer{session.token, 0, 0, 64, true, true};
@@ -272,6 +286,29 @@ int main() {
         assert(!live);
         return iface.results;
     };
+    // A stale active agreement must not turn the next invitation into
+    // A-MPDU traffic. Use the same packet sizes as the real radio.
+    session.setEnabled(false);
+    for (unsigned n = 0; n < 220; ++n) {
+        run(source(peer, 1484, 1), source(peer, 1484, 2));
+        assert(sent.size() == 2 && sent.front()[0] == 0x08 && sent.back()[0] == 0x08);
+        nowUS += 250;
+    }
+    assert(pairCalls == 0 && obs.txBaWarmupFrames == 440 && !obs.txBaWantRequest);
+    for (unsigned n = 0; n < 60; ++n)
+        run(source(peer, 1484, 1), source(peer, 1484, 2));
+    assert(sent.size() == 2 && sent.front()[0] == 0x88 && sent.front()[24] == 0 && pairCalls == 0);
+    nowUS += ItlMonterey::TxBulkBurst::kGapUS;
+    run(source(peer, 1484, 1), source(peer, 1484, 2));
+    assert(sent.front()[0] == 0x08 && !obs.txBurst.ready(nowUS));
+    obs.txBaActive = false;
+    obs.watchdogTicks = 42;
+    for (unsigned n = 0; n < 260; ++n)
+        run(source(peer, 1484, 1), source(peer, 1484, 2));
+    assert(obs.txBaWantRequest && !memcmp(obs.txBaRequestPeer, peer, 6));
+    obs.txBaActive = true;
+    obs.txBaWantRequest = false;
+    session.enabled = true;
     driver.com.txq[10].cur = 255;
     obs.txAggSeq = 4095;
     for (unsigned i = 0; i < 16; ++i) {
@@ -311,7 +348,9 @@ int main() {
     }
     run(source(peer, 1484, 1), source(other, 1484, 2));
     assert(sent.size() == 2 && !memcmp(sent[1].data() + 4, other, 6));
+    assert(!obs.txBurst.ready(nowUS));
     run(source(peer, 1484, 1), source(group, 1484, 2));
+    obs.txBurst.note(nowUS, ItlMonterey::TxBulkBurst::kBytes);
     assert(sent.size() == 2 && sent[1][0] == 0x08);
     run(source(peer, 1484, 1), source(peer, 60, 2));
     assert(sent.size() == 2 && sent[1][0] == 0x08);
@@ -339,5 +378,5 @@ int main() {
     session.clear();
     run(source(peer, 1484, 1), source(peer, 1484, 2));
     assert(sent.size() == 2);
-    puts("Monterey TX pair, padding, sequence wrap, ownership and fallback tests passed");
+    puts("Monterey TX burst, 7265D gate, pair, padding, sequence wrap, ownership and fallback tests passed");
 }

@@ -157,7 +157,7 @@ attach(IOPCIDevice *device)
 #endif
 #ifdef ITL_MONTEREY_PASSIVE
     if (auto *ctl = getController()) {
-        ctl->setProperty("ITL7265ProbeVersion", (uint32_t)36, 32);
+        ctl->setProperty("ITL7265ProbeVersion", (uint32_t)37, 32);
         ctl->setProperty("ITL7265ListenMode", (uint32_t)0, 32);
         ctl->setProperty("ITL7265DualMacFailed", (uint32_t)0, 32);
         ctl->setProperty("ITL7265SingleMacErr", (uint32_t)0, 32);
@@ -192,7 +192,10 @@ attach(IOPCIDevice *device)
         ctl->setProperty("ITL7265TxBaEnabled", (uint32_t)1, 32);
         ctl->setProperty("ITL7265TxBaUseLq", (uint32_t)1, 32);
         ctl->setProperty("ITL7265TxBaState", "idle");
-        ctl->setProperty("ITL7265TxAmsduEnabled", (uint32_t)1, 32);
+        ctl->setProperty("ITL7265TxBaWarmupFrames", (uint32_t)0, 32);
+        ctl->setProperty("ITL7265TxBaIdleCloses", (uint32_t)0, 32);
+        ctl->setProperty("ITL7265TxAmsduSupported", (uint32_t)ItlMonterey::kTxAmsduSupported, 32);
+        ctl->setProperty("ITL7265TxAmsduEnabled", (uint32_t)observer7265.txAmsdu.isEnabled(), 32);
         ctl->setProperty("ITL7265TxAmsduAgreed", (uint32_t)0, 32);
         ctl->setProperty("ITL7265TxAmsduPairs", (uint32_t)0, 32);
         ctl->setProperty("ITL7265TxAmsduFallback", (uint32_t)0, 32);
@@ -2231,10 +2234,10 @@ bool itlMontereyTryAwdlPair(ItlHalService *hal, mbuf_t first, mbuf_t second)
     return iwm && iwm->montereyAwdlTryPair(first, second);
 }
 
-unsigned itlMontereyAwdlTxFreeDataSlots(ItlHalService *hal)
+unsigned itlMontereyAwdlTxFreeDataSlots(ItlHalService *hal, bool *allowPair)
 {
     ItlIwm *iwm = OSDynamicCast(ItlIwm, hal);
-    return iwm ? iwm->montereyAwdlTxFreeDataSlots() : 0U;
+    return iwm ? iwm->montereyAwdlTxFreeDataSlots(allowPair) : 0U;
 }
 
 void itlMontereyAwdlSetBackpressured(ItlHalService *hal, bool backpressured)
@@ -2271,9 +2274,9 @@ void ItlIwm::iwm_monterey_standalone_leave(struct iwm_softc *sc)
     iwm_monterey_tx_ba_teardown(sc, false, true);
     observer7265.txBaWantRequest = false;
     observer7265.txBaAnswerReady = false;
-    observer7265.txBaPendingDel = false;
+    observer7265.txBaPendingDel = ItlMonterey::Observer::kBaKeep;
     observer7265.txBaAttempts = 0;
-    observer7265.txBulkPeerCount = 0;
+    observer7265.txBurst.reset();
     const bool wasActive = observer7265.standaloneActive;
     const bool wasSta = observer7265.standaloneStaOk;
     observer7265.txReady = false;
@@ -2890,6 +2893,7 @@ int ItlIwm::iwm_monterey_ensure_peer_sta(struct iwm_softc *sc, const uint8_t pee
         obs.rxBaPeerStaAdded = false;
         obs.rxBaPeerGen = -1;
         obs.rxBaActiveTids = 0;
+        __atomic_store_n(&obs.rxBaPendingDelTids, uint8_t(0), __ATOMIC_RELEASE);
         memset(&obs.rxSeqTracker, 0, sizeof(obs.rxSeqTracker));
     }
 
@@ -3017,6 +3021,16 @@ int ItlIwm::iwm_monterey_send_peer_lq(struct iwm_softc *sc)
     return iwm_send_cmd_pdu(sc, IWM_LQ_CMD, 0, sizeof(lq), &lq);
 }
 
+// Revalidate deferred requests under the gate after any sleeping firmware
+// command. A different destination or an idle peer may have taken over.
+static bool montereyBurstReady(const ItlMonterey::Observer &state, const void *peer)
+{
+    uint64_t uptime, ns;
+    clock_get_uptime(&uptime);
+    absolutetime_to_nanoseconds(uptime, &ns);
+    return state.txBurst.ready(ns / 1000) && !memcmp(state.txBulkPeerAddr, peer, 6);
+}
+
 void ItlIwm::iwm_monterey_tx_ba_task(void *arg)
 {
     ItlIwm *that = static_cast<ItlIwm *>(arg);
@@ -3030,7 +3044,7 @@ void ItlIwm::iwm_monterey_tx_ba_task(void *arg)
     if (!obs.standaloneActive || !obs.standaloneStaOk || (sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
         obs.txBaWantRequest = false;
         obs.txBaAnswerReady = false;
-        obs.txBaPendingDel = false;
+        obs.txBaPendingDel = ItlMonterey::Observer::kBaKeep;
         splx(s);
         return;
     }
@@ -3043,11 +3057,17 @@ void ItlIwm::iwm_monterey_tx_ba_task(void *arg)
     static constexpr uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
 
     // 1) Handle pending DELBA or stall fallback teardown first.
-    if (__atomic_exchange_n(&obs.txBaPendingDel, false, __ATOMIC_ACQ_REL)) {
-        that->iwm_monterey_tx_ba_teardown(sc, false);
+    const uint8_t closing = __atomic_exchange_n(&obs.txBaPendingDel,
+        ItlMonterey::Observer::kBaKeep, __ATOMIC_ACQ_REL);
+    if (closing) {
+        const bool idle = closing == ItlMonterey::Observer::kBaIdle;
+        that->iwm_monterey_tx_ba_teardown(sc, idle);
         obs.txBaAttempts = 0;
+        if (idle)
+            __atomic_fetch_add(&obs.txBaIdleCloses, 1U, __ATOMIC_RELAXED);
         if (ctl)
-            ctl->setProperty("ITL7265TxBaState", obs.txBaFaulted ? "stall-fallback" : "delba-closed");
+            ctl->setProperty("ITL7265TxBaState", idle ? "idle" :
+                             obs.txBaFaulted ? "stall-fallback" : "delba-closed");
     }
 
     // 2) Handle received ADDBA Response from peer.
@@ -3130,21 +3150,30 @@ void ItlIwm::iwm_monterey_tx_ba_task(void *arg)
                             // If LQ_CMD was rejected without crashing, gracefully fall back to explicit rate_n_flags.
                             if (lqErr != 0)
                                 obs.txBaUseLqTable = false;
-                            that->getMainCommandGate()->runAction([](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                            auto activate = [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
                                 auto *self = static_cast<ItlIwm *>(arg0);
+                                auto &state = self->observer7265;
+                                if (!state.txReady || !state.txBaEnabled || !state.txBaQueueEnabled ||
+                                    state.txBaPendingDel || state.txAmsdu.generation != self->com.sc_generation ||
+                                    state.txBaAnswer.token != state.txAmsdu.token ||
+                                    state.rxBaPeerGen != self->com.sc_generation ||
+                                    memcmp(state.rxBaPeerAddr, state.txBaPeerAddr, 6))
+                                    return kIOReturnNotReady;
                                 auto &ring = self->com.txq[ItlMonterey::Observer::kTxAggQid];
                                 self->observer7265.txAggSeq = uint16_t(ring.cur & 0xff);
                                 __atomic_store_n(&self->observer7265.txAggLastProgressTicks,
                                     __atomic_load_n(&self->observer7265.watchdogTicks, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
                                 self->observer7265.txAggStallSinceTick = 0;
-                                auto &state = self->observer7265;
                                 state.txBaWindow = MIN(unsigned(state.txBaAnswer.window),
                                                        unsigned(ItlMonterey::Observer::kTxAggWindow));
                                 state.txBaActive = true;
                                 return kIOReturnSuccess;
-                            }, that);
+                            };
+                            const bool active = that->getMainCommandGate()->runAction(activate, that) == kIOReturnSuccess;
+                            if (!active && obs.txBaQueueEnabled && sc->sc_generation == genBefore)
+                                that->iwm_monterey_tx_ba_teardown(sc, false);
                             if (ctl)
-                                ctl->setProperty("ITL7265TxBaState", "active");
+                                ctl->setProperty("ITL7265TxBaState", active ? "active" : "stale-answer");
                         }
                     }
                 }
@@ -3159,6 +3188,7 @@ void ItlIwm::iwm_monterey_tx_ba_task(void *arg)
         auto *self = static_cast<ItlIwm *>(arg0);
         auto &state = self->observer7265;
         if (!__atomic_exchange_n(&state.txBaWantRequest, false, __ATOMIC_ACQ_REL) ||
+            !montereyBurstReady(state, state.txBaRequestPeer) ||
             (state.txBaActive && self->com.txq[ItlMonterey::Observer::kTxAggQid].queued))
             return kIOReturnNotReady;
         memcpy(out, state.txBaRequestPeer, 6);
@@ -3180,7 +3210,8 @@ void ItlIwm::iwm_monterey_tx_ba_task(void *arg)
             auto sendRequest = [](OSObject *, void *arg0, void *addr, void *, void *) -> IOReturn {
                 auto *self = static_cast<ItlIwm *>(arg0);
                 auto &state = self->observer7265;
-                if (!state.txReady || state.txBaActive || state.txBaAnswerReady ||
+                if (!state.txReady || !state.txBaEnabled || state.txBaActive || state.txBaAnswerReady ||
+                    !montereyBurstReady(state, addr) ||
                     state.rxBaPeerGen != self->com.sc_generation ||
                     memcmp(state.rxBaPeerAddr, addr, 6))
                     return kIOReturnNotReady;
@@ -3576,12 +3607,12 @@ void ItlIwm::iwm_monterey_listen_task(void *arg)
             splx(s);
             return;
         } else if (cmdCtl == 111 || cmdCtl == 112) {
-            // Disabling takes effect for the next MPDU. Re-enable only
-            // within an agreed session or after the next ADDBA exchange.
+            // Keep old control numbers harmless on firmware affected by 0xEDC.
             bool enable = cmdCtl == 111;
             auto setEnabled = [](OSObject *, void *arg0, void *flag, void *, void *) -> IOReturn {
                 auto &state = static_cast<ItlIwm *>(arg0)->observer7265;
-                state.txAmsdu.enabled = *static_cast<bool *>(flag);
+                state.txAmsdu.setEnabled(*static_cast<bool *>(flag));
+                *static_cast<bool *>(flag) = state.txAmsdu.isEnabled();
                 return kIOReturnSuccess;
             };
             if (that->getMainCommandGate()->runAction(setEnabled, that, &enable) == kIOReturnSuccess && ctl)

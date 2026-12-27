@@ -21,7 +21,7 @@
 #include <libkern/version.h>
 extern int itlMontereyTransmitAwdlFrame(ItlHalService *hal, mbuf_t packet);
 extern uint8_t itlMontereyAwdlChannel(ItlHalService *hal);
-extern unsigned itlMontereyAwdlTxFreeDataSlots(ItlHalService *hal);
+extern unsigned itlMontereyAwdlTxFreeDataSlots(ItlHalService *hal, bool *allowPair = nullptr);
 extern void itlMontereyAwdlSetBackpressured(ItlHalService *hal, bool backpressured);
 extern bool itlMontereyPeerPacingEnabled();
 extern bool itlMontereyTryAwdlPair(ItlHalService *hal, mbuf_t first, mbuf_t second);
@@ -1171,7 +1171,9 @@ requestPacketTx(void *object, UInt )
                 setProperty("ITL7265ReqTxCalls", (uint32_t)awdlReqTxCalls, 32);
                 return;
             }
-            unsigned freeSlots = itlMontereyAwdlTxFreeDataSlots(fHalService);
+            // Do not hold an mbuf or take an extra command gate on the ordinary path.
+            bool allowPair = false;
+            unsigned freeSlots = itlMontereyAwdlTxFreeDataSlots(fHalService, &allowPair);
             if (freeSlots == 0) {
                 ++awdlReqTxBackpressure;
                 itlMontereyAwdlSetBackpressured(fHalService, true);
@@ -1213,7 +1215,7 @@ requestPacketTx(void *object, UInt )
                         mbuf_t next = mbuf_nextpkt(m);
                         mbuf_setnextpkt(m, NULL);
                         mbuf_t tx = prepareAwdlData(m, localAddr);
-                        const bool bulk = tx && mbuf_len(tx) > ItlMonterey::kTxBulkThreshold &&
+                        const bool bulk = allowPair && tx && mbuf_len(tx) > ItlMonterey::kTxBulkThreshold &&
                             !(static_cast<const uint8_t *>(mbuf_data(tx))[4] & 1) &&
                             !itlMontereyPeerPacingEnabled();
                         if (pending) {
