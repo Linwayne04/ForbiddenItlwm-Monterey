@@ -29,7 +29,9 @@ def summarize(lines):
         item = active.get(key)
         if not item or now < item["connect"]:
             continue
-        if event == "Started":
+        if event == "WaitForAnswer" and "start" not in item:
+            item.setdefault("wait", now)
+        elif event == "Started":
             item.setdefault("start", now)
         elif event == "Progress" and "start" in item:
             previous = item.get("progress", item["start"])
@@ -50,9 +52,14 @@ def row(item):
         return f'{(item[last] - item[first]).total_seconds():.3f}'
 
     gap = f'{item["max_gap"]:.3f}' if "max_gap" in item else "-"
+    # WaitForAnswer marks a sender state, not delivery at the recipient.
+    phase = "transfer" if "start" in item else "wait" if "wait" in item else "connect"
+    if item["result"] == "Finished":
+        phase = "done"
+    wait = elapsed("wait", "start" if "start" in item else "end")
     return "  ".join((item["connect"].isoformat(timespec="seconds"), item["result"],
                       elapsed("connect", "start"), gap, elapsed("progress", "end"),
-                      elapsed("connect", "end")))
+                      elapsed("connect", "end"), phase, wait))
 
 
 def main():
@@ -75,7 +82,7 @@ def main():
     if not items:
         print("No matching sender callbacks in the log interval.")
         return
-    print("Connecting (local)   result  start_s  max_progress_gap_s  tail_s  total_s")
+    print("Connecting (local)   result  start_s  max_progress_gap_s  tail_s  total_s  phase  wait_s")
     for item in sorted(items, key=lambda x: x["connect"]):
         print(row(item))
 
